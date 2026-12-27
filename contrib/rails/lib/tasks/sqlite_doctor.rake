@@ -4,9 +4,9 @@
 #   on a database built from the schema at that revision, and scans the SQL
 #   with the sqlite-doctor binary. Exits 1 when a finding fails the check
 #   (any finding, or with FAIL_ON the listed codes and, for rows, a table
-#   with fewer rows after migrating; tables dropped or renamed, and rows
-#   replaced one for one, do not count) and 2 when the check is incomplete
-#   or fails; otherwise it returns, so later tasks still run.
+#   name with fewer rows after migrating; a table name absent after
+#   migrating is ignored) and 2 when the check is incomplete or fails;
+#   otherwise it returns, so later tasks still run.
 # bin/rails sqlite_doctor:capture [DATABASE=<name>] [OUTPUT=tmp/migration.sql]
 #   Only writes the captured SQL.
 
