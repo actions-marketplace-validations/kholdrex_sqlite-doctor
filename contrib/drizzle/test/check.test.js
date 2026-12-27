@@ -304,3 +304,139 @@ test("base applies --foreign-keys off while it replays the old migrations", asyn
   assert.equal(off.status, 0, off.output);
   assert.match(off.output, /No pending migrations\./);
 });
+
+test("--fail-on fails only on the listed codes and lost rows", async () => {
+  const root = project(1);
+  seededDatabase(root);
+  addMigration(root, journal.entries[1].tag, rebuild, journal.entries[1].when);
+
+  assert.equal((await run({ root, database: "app.db", failOn: "SQLD001, sqld003,rows" })).status, 1);
+  const { status, output } = await run({ root, database: "app.db", failOn: "SQLD003" });
+  assert.equal(status, 0, output);
+  assert.match(output, /SQLD001:/);
+  assert.match(output, /--fail-on SQLD003 does not include these, so the check passes\./);
+});
+
+test("--fail-on matches a lower-case code when no rows are lost", async () => {
+  const root = project(1);
+  seededDatabase(root);
+  addMigration(root, journal.entries[1].tag, rebuild, journal.entries[1].when);
+
+  const { status, output } = await run({ root, database: "app.db", foreignKeys: false, failOn: "sqld002" });
+
+  assert.equal(status, 1, output);
+  assert.doesNotMatch(output, /Rows lost/);
+});
+
+test("--fail-on without SQLD002 passes a rebuild that deletes nothing", async () => {
+  const root = project(1);
+  seededDatabase(root);
+  addMigration(root, journal.entries[1].tag, rebuild, journal.entries[1].when);
+
+  const { status, output } = await run({ root, database: "app.db", foreignKeys: false, failOn: "SQLD001,SQLD003,rows" });
+
+  assert.equal(status, 0, output);
+  assert.match(output, /SQLD002:/);
+});
+
+test("rows lost on the copy fail the check only with --fail-on rows", async () => {
+  const root = project(1);
+  seededDatabase(root);
+  addMigration(root, "0001_clear_children", "DELETE FROM children;", journal.entries[1].when);
+
+  const plain = await run({ root, database: "app.db" });
+  assert.equal(plain.status, 0, plain.output);
+  assert.match(plain.output, /Rows lost on the copy: children: 1 -> 0/);
+  assert.equal((await run({ root, database: "app.db", failOn: "rows" })).status, 1);
+});
+
+test("--fail-on with an unknown item or nothing is an error", async () => {
+  const root = project(1);
+  seededDatabase(root);
+
+  await assert.rejects(run({ root, database: "app.db", failOn: "SQLD001,cascade" }),
+    (error) => error instanceof CheckError && /--fail-on lists "cascade"/.test(error.message));
+  await assert.rejects(run({ root, database: "app.db", failOn: "" }), CheckError);
+  await assert.rejects(run({ root, database: "app.db", failOn: "SQLD001," }), CheckError);
+});
+
+test("base reports a new migration the migrator skips for its older timestamp", async () => {
+  const repository = fs.mkdtempSync(path.join(os.tmpdir(), "drizzle-repo-"));
+  directories.push(repository);
+  project(2, repository);
+  commit(repository);
+  addMigration(repository, "0002_late_branch", "DELETE FROM children;", journal.entries[1].when);
+
+  const { status, output } = await run({ root: repository, base: "HEAD" });
+
+  assert.equal(status, 2, output);
+  assert.match(output, /No pending migrations\./);
+  assert.match(output, /drizzle\/0002_late_branch\.sql \(journal tag 0002_late_branch, when \d+\) is new since HEAD, but the migrator skips it/);
+});
+
+test("the command passes --fail-on to the check", () => {
+  const root = project(1);
+  seededDatabase(root);
+  addMigration(root, journal.entries[1].tag, rebuild, journal.entries[1].when);
+  fs.symlinkSync(path.resolve(here, "../node_modules"), path.join(root, "node_modules"));
+  const command = path.resolve(here, "../bin/sqlite-doctor-drizzle.js");
+  const env = { ...process.env, SQLITE_DOCTOR: binary };
+
+  const passed = spawnSync(process.execPath, [command, "--database", "app.db", "--fail-on", "SQLD003"],
+    { cwd: root, env, encoding: "utf8" });
+  const refused = spawnSync(process.execPath, [command, "--database", "app.db", "--fail-on", "nope"],
+    { cwd: root, env, encoding: "utf8" });
+
+  assert.equal(passed.status, 0, passed.stdout + passed.stderr);
+  assert.equal(refused.status, 2);
+  assert.match(refused.stderr, /--fail-on lists "nope"/);
+});
+
+test("an incomplete check exits 2 whatever --fail-on lists", async () => {
+  const root = project(1);
+  seededDatabase(root);
+  addMigration(root, "0001_duplicate", "INSERT INTO parents VALUES (1, 'b');", journal.entries[1].when);
+
+  const { status, output } = await run({ root, database: "app.db", failOn: "SQLD003" });
+
+  assert.equal(status, 2, output);
+});
+
+test("a dropped table is not counted as lost rows", async () => {
+  const root = project(1);
+  seededDatabase(root);
+  addMigration(root, "0001_drop_children", "DROP TABLE children;", journal.entries[1].when);
+
+  const { status, output } = await run({ root, database: "app.db", failOn: "rows" });
+
+  assert.equal(status, 0, output);
+  assert.doesNotMatch(output, /Rows lost/);
+});
+
+test("base reports a skipped migration next to one that runs, and one that shares its file", async () => {
+  const repository = fs.mkdtempSync(path.join(os.tmpdir(), "drizzle-repo-"));
+  directories.push(repository);
+  project(2, repository);
+  commit(repository);
+  addMigration(repository, "0002_late_branch", "SELECT 1;", journal.entries[1].when - 1);
+  addMigration(repository, "./0002_late_branch", "SELECT 1;", journal.entries[1].when + 1);
+  addMigration(repository, "0003_on_time", "SELECT 2;", journal.entries[1].when + 2);
+
+  const { status, output } = await run({ root: repository, base: "HEAD" });
+
+  assert.equal(status, 2, output);
+  assert.match(output, /drizzle\/0003_on_time\.sql/);
+  assert.match(output, /drizzle\/0002_late_branch\.sql \(journal tag 0002_late_branch, when \d+\) is new since HEAD, but the migrator skips it/);
+});
+
+test("the command refuses --fail-on given twice", () => {
+  const root = project(1);
+  const command = path.resolve(here, "../bin/sqlite-doctor-drizzle.js");
+  const env = { ...process.env, SQLITE_DOCTOR: binary };
+
+  const twice = spawnSync(process.execPath, [command, "--database", "app.db", "--fail-on", "rows", "--fail-on", "SQLD003"],
+    { cwd: root, env, encoding: "utf8" });
+
+  assert.equal(twice.status, 2);
+  assert.match(twice.stderr, /give --fail-on once/);
+});

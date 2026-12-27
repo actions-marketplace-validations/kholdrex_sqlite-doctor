@@ -124,6 +124,26 @@ class RailtieTest < Minitest::Test
     assert_equal "0", tables.strip, "the check must not migrate the configured database"
   end
 
+  def test_fail_on_from_the_environment_decides_what_fails
+    migration("db/migrate/20260101000001_create_tables.rb", TABLES)
+    File.write(File.join(@root, "db", "schema.rb"), SCHEMA)
+    commit_base
+    migration("db/migrate/20260101000002_allow_orphans.rb", "change_column_null :children, :parent_id, true")
+
+    output, status = run_app("BASE" => "HEAD", "FAIL_ON" => "SQLD001,SQLD003,rows")
+    assert_equal 0, status.exitstatus, output
+    assert_includes output, "SQLD002:"
+    assert_includes output, "after ran"
+
+    output, status = run_app("BASE" => "HEAD", "FAIL_ON" => "SQLD002")
+    assert_equal 1, status.exitstatus, output
+    refute_includes output, "after ran"
+
+    output, status = run_app("BASE" => "HEAD", "FAIL_ON" => "")
+    assert_equal 2, status.exitstatus, output
+    assert_includes output, "lists nothing"
+  end
+
   def test_base_with_custom_nested_migrations_in_a_subdirectory_app
     migration("db/custom_migrate/2026/20260101000001_create_tables.rb", TABLES)
     FileUtils.mkdir_p(File.join(@root, "db"))

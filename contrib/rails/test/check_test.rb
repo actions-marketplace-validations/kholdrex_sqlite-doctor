@@ -98,6 +98,65 @@ class CheckTest < Minitest::Test
     assert_match(%r{SQLD001: .*\n  --> db/migrate/20260101000001_manual_rebuild\.rb\n}, @io.string)
   end
 
+  def test_fail_on_fails_only_on_the_listed_codes_and_lost_rows
+    migration(20260101000001, REBUILD)
+    assert_equal 1, check(fail_on: "SQLD001, sqld003,rows")
+
+    @io = StringIO.new
+    assert_equal 0, check(fail_on: "SQLD003")
+    assert_includes @io.string, "SQLD001:"
+    assert_includes @io.string, "FAIL_ON=SQLD003 does not include these, so the check passes."
+  end
+
+  def test_a_harmless_rebuild_passes_when_fail_on_leaves_out_sqld002
+    migration(20260101000001, "change_column_null :children, :parent_id, true")
+
+    assert_equal 1, check
+    assert_includes @io.string, "SQLD002:"
+
+    @io = StringIO.new
+    assert_equal 0, check(fail_on: "SQLD001,SQLD003,rows")
+    refute_includes @io.string, "Rows lost on the copy"
+  end
+
+  def test_rows_lost_on_the_copy_fail_the_check_only_with_fail_on_rows
+    migration(20260101000001, %(execute "DELETE FROM children"))
+
+    assert_equal 0, check
+    assert_includes @io.string, "Rows lost on the copy: children 1 -> 0"
+
+    @io = StringIO.new
+    assert_equal 1, check(fail_on: "rows")
+  end
+
+  def test_fail_on_matches_a_lower_case_code_without_lost_rows
+    migration(20260101000001, REBUILD)
+
+    assert_equal 1, check(fail_on: "sqld001")
+  end
+
+  def test_an_incomplete_check_exits_2_whatever_fail_on_lists
+    migration(20260101000001, %(execute "INSERT INTO parents VALUES (1, 1, 'duplicate')"))
+
+    assert_equal 2, check(fail_on: "SQLD003")
+  end
+
+  def test_a_dropped_table_is_not_counted_as_lost_rows
+    migration(20260101000001, "drop_table :children")
+
+    assert_equal 0, check(fail_on: "rows")
+    refute_includes @io.string, "Rows lost on the copy"
+  end
+
+  def test_fail_on_with_an_unknown_item_or_nothing_is_an_error
+    migration(20260101000001, REBUILD)
+
+    assert_equal 2, check(fail_on: "SQLD001,cascade")
+    assert_includes @io.string, 'FAIL_ON lists "cascade"'
+    assert_equal 2, check(fail_on: "")
+    assert_equal 2, check(fail_on: "SQLD001,")
+  end
+
   def test_a_kept_capture_is_named_beside_each_finding
     migration(20260101000001, REBUILD)
     kept = File.join(@dir, "kept.sql")
