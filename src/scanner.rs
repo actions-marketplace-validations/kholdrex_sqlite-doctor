@@ -60,6 +60,11 @@ pub struct RebuildSequence {
     /// Columns of the table that takes the original name, when its CREATE
     /// TABLE lists them.
     pub(crate) replacement_columns: Option<Vec<String>>,
+    /// The statements between which column changes on that table shape the
+    /// replacement: from its CREATE to the step that puts it in place.
+    pub(crate) replacement_changes: (usize, usize),
+    /// Schema of that table, when its CREATE or the drop tells.
+    pub(crate) replacement_schema: Option<String>,
 }
 
 impl RebuildSequence {
@@ -173,8 +178,64 @@ pub struct DeleteActionReference {
     /// The column that declares the reference inline. `DROP COLUMN` takes
     /// such a reference with it; a table constraint has none.
     pub(crate) column: Option<String>,
+    /// The referencing columns, inline or from `FOREIGN KEY (...)`.
+    pub(crate) columns: Option<Vec<String>>,
+    /// The parent columns listed after the parent's name, if any.
+    pub(crate) referenced_columns: Option<Vec<String>>,
+    /// Declared by `CREATE TABLE IF NOT EXISTS`.
+    pub(crate) if_not_exists: bool,
     /// The `ROLLBACK` that undid the CREATE TABLE, if one did.
     pub(crate) undone_at: Option<usize>,
+}
+
+/// A `REFERENCES` clause in a `CREATE TABLE` or `ALTER TABLE ... ADD COLUMN`.
+/// `action` is `None` for `NO ACTION`, `RESTRICT` or no `ON DELETE` clause.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ForeignKeyDeclaration {
+    pub(crate) dependent_table: String,
+    pub(crate) dependent_table_parts: Vec<String>,
+    pub(crate) referenced_table: String,
+    pub(crate) action: Option<DeleteAction>,
+    pub(crate) line: usize,
+    pub(crate) statement_index: usize,
+    pub(crate) dependent_identity: (String, String),
+    pub(crate) referenced_table_parts: Vec<String>,
+    pub(crate) column: Option<String>,
+    /// The referencing columns, inline or from `FOREIGN KEY (...)`.
+    pub(crate) columns: Option<Vec<String>>,
+    /// The parent columns listed after the parent's name, if any.
+    pub(crate) referenced_columns: Option<Vec<String>>,
+    /// The `ON DELETE` clause as written, such as `RESTRICT`, if there is one.
+    pub(crate) on_delete: Option<String>,
+    /// Declared by `CREATE TABLE IF NOT EXISTS`, which does nothing when the
+    /// table is already there.
+    pub(crate) if_not_exists: bool,
+    pub(crate) undone_at: Option<usize>,
+}
+
+impl ForeignKeyDeclaration {
+    fn delete_action_reference(&self) -> Option<DeleteActionReference> {
+        self.action.map(|action| self.as_reference(action))
+    }
+
+    /// The declaration as a reference with `action`, to follow it through
+    /// renames, drops and rollbacks like one.
+    pub(crate) fn as_reference(&self, action: DeleteAction) -> DeleteActionReference {
+        DeleteActionReference {
+            dependent_table: self.dependent_table.clone(),
+            referenced_table: self.referenced_table.clone(),
+            action,
+            line: self.line,
+            statement_index: self.statement_index,
+            dependent_identity: self.dependent_identity.clone(),
+            referenced_table_parts: self.referenced_table_parts.clone(),
+            column: self.column.clone(),
+            columns: self.columns.clone(),
+            referenced_columns: self.referenced_columns.clone(),
+            if_not_exists: self.if_not_exists,
+            undone_at: self.undone_at,
+        }
+    }
 }
 
 /// A `DROP TABLE` or an `ALTER TABLE ... RENAME TO`, and the statement that
@@ -213,6 +274,12 @@ pub struct ScanReport {
     pub(crate) foreign_keys_pragmas_in_transactions: Vec<ForeignKeysPragmaInTransaction>,
     pub(crate) rebuilds: Vec<RebuildSequence>,
     pub(crate) delete_action_references: Vec<DeleteActionReference>,
+    /// Every `REFERENCES` clause, with or without an `ON DELETE` action.
+    pub(crate) foreign_keys: Vec<ForeignKeyDeclaration>,
+    /// The input attaches a database, so unqualified names may mean it.
+    pub(crate) attaches: bool,
+    /// Every name a temp table has had.
+    pub(crate) temp_names: Vec<String>,
     pub(crate) schema_objects: Vec<SchemaObject>,
     pub(crate) dropped_schema_objects: Vec<DroppedSchemaObject>,
     pub(crate) table_changes: Vec<TableChange>,
@@ -249,13 +316,28 @@ impl ScanReport {
     }
 }
 
-/// An `ALTER TABLE ... RENAME COLUMN`, or with `to` empty a `DROP COLUMN`.
+/// An `ALTER TABLE ... RENAME COLUMN`, `DROP COLUMN` or `ADD COLUMN`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ColumnChange {
     pub(crate) statement_index: usize,
     pub(crate) table_parts: Vec<String>,
-    pub(crate) from: String,
-    pub(crate) to: Option<String>,
+    /// Schema and table the statement changes, as far as the scanner can
+    /// resolve them.
+    pub(crate) table: (String, String),
+    /// The name has no schema and a temp table has used it, or a database
+    /// is attached, so the change may have hit another table than the one
+    /// `table` names.
+    pub(crate) uncertain: bool,
+    pub(crate) column: String,
+    pub(crate) kind: ColumnChangeKind,
+    pub(crate) undone_at: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ColumnChangeKind {
+    RenamedTo(String),
+    Dropped,
+    Added,
 }
 
 /// Recognizes copy/drop/rename, copy-out/drop/recreate/copy-back and
@@ -267,6 +349,9 @@ pub fn scan_sql(sql: &str) -> ScanReport {
         foreign_keys_pragmas_in_transactions: Vec::new(),
         rebuilds: Vec::new(),
         delete_action_references: Vec::new(),
+        foreign_keys: Vec::new(),
+        attaches: false,
+        temp_names: Vec::new(),
         schema_objects: Vec::new(),
         dropped_schema_objects: Vec::new(),
         table_changes: Vec::new(),
@@ -317,13 +402,19 @@ pub fn scan_sql(sql: &str) -> ScanReport {
                 undone_at: None,
             });
             journal.record(Undoable::TableChange(report.table_changes.len() - 1));
-        } else if let Some((table, from, to)) = changed_column(statement) {
+        } else if let Some((table, column, kind)) = changed_column(statement) {
+            let uncertain =
+                table.parts.len() == 1 && (unreadable_temp || attached || temps.shadowed(&table));
             report.column_changes.push(ColumnChange {
                 statement_index,
+                table: owned(temps.resolve(&table)),
+                uncertain,
                 table_parts: table.parts,
-                from,
-                to,
+                column,
+                kind,
+                undone_at: None,
             });
+            journal.record(Undoable::ColumnChange(report.column_changes.len() - 1));
         } else if let Some(command) = TransactionCommand::parse(statement) {
             journal.apply(command, statement_index, &mut report);
         }
@@ -376,11 +467,15 @@ pub fn scan_sql(sql: &str) -> ScanReport {
                 report.dropped_schema_objects.len() - 1,
             ));
         }
-        for reference in delete_action_references(statement, statement_index, &temps) {
-            report.delete_action_references.push(reference);
-            journal.record(Undoable::Reference(
-                report.delete_action_references.len() - 1,
-            ));
+        for declaration in foreign_key_declarations(statement, statement_index, &temps) {
+            if let Some(reference) = declaration.delete_action_reference() {
+                report.delete_action_references.push(reference);
+                journal.record(Undoable::Reference(
+                    report.delete_action_references.len() - 1,
+                ));
+            }
+            report.foreign_keys.push(declaration);
+            journal.record(Undoable::ForeignKey(report.foreign_keys.len() - 1));
         }
         if let Some(value) = pragma_assignment(statement, "legacy_alter_table") {
             legacy_alter_table = value;
@@ -399,6 +494,9 @@ pub fn scan_sql(sql: &str) -> ScanReport {
         foreign_key_states.push(foreign_keys_enabled);
     }
 
+    report.attaches = attached;
+    report.temp_names = temps.ever.iter().cloned().collect();
+    report.temp_names.sort_unstable();
     let mut candidates = Vec::<RebuildCandidate>::new();
     let mut temp_tables = TempTables::default();
     let mut attached = false;
@@ -1010,6 +1108,8 @@ fn after_transaction_name(tokens: &[Token], at: usize) -> usize {
 #[derive(Debug, Clone, Copy)]
 enum Undoable {
     TableChange(usize),
+    ForeignKey(usize),
+    ColumnChange(usize),
     ObjectCreation(usize),
     ObjectDrop(usize),
     Reference(usize),
@@ -1109,6 +1209,14 @@ impl TransactionJournal {
                         table.kind == TableChangeKind::Dropped,
                     )
                 }
+                Undoable::ColumnChange(position) => {
+                    let change = &mut report.column_changes[position];
+                    (
+                        change.statement_index,
+                        &mut change.undone_at,
+                        change.kind == ColumnChangeKind::Dropped,
+                    )
+                }
                 Undoable::ObjectCreation(position) => {
                     let object = &mut report.schema_objects[position];
                     (object.statement_index, &mut object.undone_at, false)
@@ -1120,6 +1228,14 @@ impl TransactionJournal {
                 Undoable::Reference(position) => {
                     let reference = &mut report.delete_action_references[position];
                     (reference.statement_index, &mut reference.undone_at, false)
+                }
+                Undoable::ForeignKey(position) => {
+                    let declaration = &mut report.foreign_keys[position];
+                    (
+                        declaration.statement_index,
+                        &mut declaration.undone_at,
+                        false,
+                    )
                 }
             };
             let undone = match rollback {
@@ -1174,23 +1290,114 @@ fn pragma_assignment(statement: &Statement, pragma: &str) -> Option<Option<bool>
     let negative = symbol_is(tokens, value_at, '-');
     let signed = negative || symbol_is(tokens, value_at, '+');
     value_at += usize::from(signed);
-    let end = value_at + 1 + usize::from(parenthesized);
-    if tokens.len() != end || (parenthesized && !symbol_is(tokens, value_at + 1, ')')) {
+    if parenthesized && !symbol_is(tokens, tokens.len() - 1, ')') {
         return Some(None);
     }
-    // The value may be bare or quoted: `ON`, `'ON'` and `"ON"` are the same.
-    let Some(value) = tokens.get(value_at).and_then(identifier) else {
+    let value_end = tokens.len() - usize::from(parenthesized);
+    let Some(value) = tokens.get(value_at..value_end) else {
         return Some(None);
     };
-    Some(match value.as_str() {
-        "off" | "false" | "no" if !signed => Some(false),
-        "on" | "true" | "yes" if !signed => Some(true),
-        // SQLite reads a negative number as off.
-        number => number
-            .parse::<i64>()
-            .ok()
-            .map(|value| value != 0 && !negative),
+    let named = |text: &str| match text {
+        "off" | "false" | "no" => Some(false),
+        "on" | "true" | "yes" => Some(true),
+        _ => None,
+    };
+    // SQLite reads the value as text: one that starts with a digit is a
+    // number, a name it knows is that setting, and anything else is off.
+    if let [token] = value
+        && let TokenKind::StringLiteral(text) | TokenKind::QuotedIdentifier(text) = &token.kind
+    {
+        if signed {
+            return Some(None);
+        }
+        let text = text.to_ascii_lowercase();
+        return Some(Some(named(&text).unwrap_or_else(|| {
+            text.starts_with(|ch: char| ch.is_ascii_digit()) && pragma_number_is_on(&text)
+        })));
+    }
+    // A bare number can be several tokens, as in `1.5e-3`.
+    let text: Option<String> = value
+        .iter()
+        .map(|token| match &token.kind {
+            TokenKind::Word(word) => Some(word.to_ascii_lowercase()),
+            TokenKind::Symbol(symbol @ ('.' | '+' | '-')) => Some(symbol.to_string()),
+            _ => None,
+        })
+        .collect();
+    let Some(text) = text else {
+        return Some(None);
+    };
+    if is_numeric_literal(&text) {
+        // A negative number, or one that starts with its point, is off.
+        return Some(Some(
+            !negative && !text.starts_with('.') && pragma_number_is_on(&text),
+        ));
+    }
+    Some(if signed || value.len() != 1 {
+        None
+    } else {
+        named(&text)
     })
+}
+
+/// Whether `text` is an SQLite numeric literal: `12`, `1.5`, `.5`, `1.`,
+/// each with an optional exponent, or a hexadecimal `0x1f`.
+fn is_numeric_literal(text: &str) -> bool {
+    if let Some(hex) = text.strip_prefix("0x") {
+        return !hex.is_empty() && hex.chars().all(|ch| ch.is_ascii_hexdigit());
+    }
+    let (mantissa, exponent) = match text.split_once('e') {
+        Some((mantissa, exponent)) => (mantissa, Some(exponent)),
+        None => (text, None),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = |part: &str| part.chars().all(|ch| ch.is_ascii_digit());
+    let mantissa_ok =
+        digits(whole) && digits(fraction) && !(whole.is_empty() && fraction.is_empty());
+    let exponent_ok = exponent.is_none_or(|exponent| {
+        let exponent = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
+        !exponent.is_empty() && digits(exponent)
+    });
+    mantissa_ok && exponent_ok
+}
+
+/// How SQLite reads a boolean pragma value that starts with a digit: the
+/// integer `sqlite3Atoi` makes of it, which is 0 when it does not fit in 32
+/// bits, cut to its low byte. So `0.5` and `256` are off, `257` and `0x1` on.
+fn pragma_number_is_on(value: &str) -> bool {
+    let number = match value
+        .strip_prefix("0x")
+        .filter(|hex| hex.starts_with(|ch: char| ch.is_ascii_hexdigit()))
+    {
+        Some(hex) => {
+            let digits: String = hex
+                .trim_start_matches('0')
+                .chars()
+                .take_while(char::is_ascii_hexdigit)
+                .collect();
+            u32::from_str_radix(&digits, 16)
+                .ok()
+                .filter(|&number| digits.len() <= 8 && number < 0x8000_0000)
+                .map_or(0, i64::from)
+        }
+        None => {
+            let digits: String = value
+                .trim_start_matches('0')
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            if digits.is_empty() {
+                0
+            } else {
+                digits
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|&number| digits.len() <= 10 && number <= i64::from(i32::MAX))
+                    .unwrap_or(0)
+            }
+        }
+    };
+    number % 256 != 0
 }
 
 /// Temporary tables and views that exist at a point in the input, so an
@@ -1486,11 +1693,11 @@ fn dropped_schema_object(statement: &Statement) -> Option<(SchemaObjectKind, Nam
     (end == tokens.len()).then_some((kind, name))
 }
 
-fn delete_action_references(
+fn foreign_key_declarations(
     statement: &Statement,
     statement_index: usize,
     temps: &TempTables,
-) -> Vec<DeleteActionReference> {
+) -> Vec<ForeignKeyDeclaration> {
     let tokens = &statement.tokens;
     if let Some((dependent_table, start)) = added_column(statement) {
         let identity = owned(temps.resolve(&dependent_table));
@@ -1500,6 +1707,7 @@ fn delete_action_references(
             &dependent_table,
             identity,
             statement_index,
+            false,
         );
     }
     let Some((dependent_table, opening_parenthesis)) = created_table(statement) else {
@@ -1509,6 +1717,7 @@ fn delete_action_references(
         return Vec::new();
     }
 
+    let if_not_exists = token_is(tokens, 2, "IF") || token_is(tokens, 3, "IF");
     table_definition_ranges(tokens, opening_parenthesis)
         .into_iter()
         .flat_map(|range| {
@@ -1518,6 +1727,7 @@ fn delete_action_references(
                 &dependent_table,
                 created_identity(statement, &dependent_table),
                 statement_index,
+                if_not_exists,
             )
         })
         .collect()
@@ -1540,14 +1750,15 @@ fn added_column(statement: &Statement) -> Option<(Name, usize)> {
     ))
 }
 
-/// The `ON DELETE` references in one column definition or table constraint.
+/// The `REFERENCES` clauses in one column definition or table constraint.
 fn column_references(
     tokens: &[Token],
     (start, end): (usize, usize),
     dependent_table: &Name,
     dependent_identity: (String, String),
     statement_index: usize,
-) -> Vec<DeleteActionReference> {
+    if_not_exists: bool,
+) -> Vec<ForeignKeyDeclaration> {
     let mut references = Vec::new();
     // A column can carry several REFERENCES clauses; the actions of each run
     // up to the next one.
@@ -1559,20 +1770,33 @@ fn column_references(
         let Some((referenced_table, mut index)) = parse_name(tokens, reference_index + 1) else {
             continue;
         };
+        let mut referenced_columns = None;
         if symbol_is(tokens, index, '(') {
             let Some(after_columns) = after_balanced_parentheses(tokens, index) else {
                 continue;
             };
+            referenced_columns = names_in(&tokens[index + 1..after_columns - 1]);
             index = after_columns;
         }
-        let Some(action) = delete_action(tokens, index, end) else {
-            continue;
-        };
+        let action = delete_action(tokens, index, end);
         if dependent_table.matches(&referenced_table) {
             continue;
         }
-        references.push(DeleteActionReference {
+        let inline = !["CONSTRAINT", "FOREIGN"]
+            .iter()
+            .any(|keyword| token_is(tokens, start, keyword));
+        let columns = if inline {
+            identifier(&tokens[start]).map(|column| vec![column])
+        } else {
+            constraint_columns(tokens, start, reference_index)
+        };
+        references.push(ForeignKeyDeclaration {
+            columns,
+            referenced_columns,
+            on_delete: delete_clause(tokens, index, end),
+            if_not_exists,
             dependent_table: dependent_table.canonical(),
+            dependent_table_parts: dependent_table.parts.clone(),
             referenced_table: referenced_table.canonical(),
             action,
             line: tokens[reference_index].line,
@@ -1588,6 +1812,48 @@ fn column_references(
         });
     }
     references
+}
+
+/// The columns of `[CONSTRAINT name] FOREIGN KEY (a, b)` before `REFERENCES`.
+fn constraint_columns(tokens: &[Token], start: usize, references: usize) -> Option<Vec<String>> {
+    // The nearest FOREIGN KEY: SQLite accepts table constraints without a
+    // comma between them.
+    let foreign = (start..references).rfind(|&index| token_is(tokens, index, "FOREIGN"))?;
+    if !token_is(tokens, foreign + 1, "KEY") || !symbol_is(tokens, foreign + 2, '(') {
+        return None;
+    }
+    let close = after_balanced_parentheses(tokens, foreign + 2)? - 1;
+    if close > references {
+        return None;
+    }
+    names_in(&tokens[foreign + 3..close])
+}
+
+/// The names in a comma-separated list such as `a, b`.
+fn names_in(tokens: &[Token]) -> Option<Vec<String>> {
+    let mut names = Vec::new();
+    for token in tokens {
+        if token.kind != TokenKind::Symbol(',') {
+            names.push(identifier(token)?);
+        }
+    }
+    (!names.is_empty()).then_some(names)
+}
+
+/// The last `ON DELETE` clause as written: `CASCADE`, `SET NULL`,
+/// `SET DEFAULT`, `RESTRICT` or `NO ACTION`.
+fn delete_clause(tokens: &[Token], start: usize, end: usize) -> Option<String> {
+    let index = (start..end)
+        .rfind(|index| token_is(tokens, *index, "ON") && token_is(tokens, index + 1, "DELETE"))?;
+    let word = |offset: usize| match tokens.get(index + offset).map(|token| &token.kind) {
+        Some(TokenKind::Word(word)) => Some(word.to_ascii_uppercase()),
+        _ => None,
+    };
+    let first = word(2)?;
+    match (first.as_str(), word(3)) {
+        ("SET" | "NO", Some(second)) => Some(format!("{first} {second}")),
+        _ => Some(first),
+    }
 }
 
 /// The action of the last `ON DELETE` clause, which is the one SQLite keeps.
@@ -1814,25 +2080,33 @@ fn renamed_table(statement: &Statement) -> Option<(Name, Name)> {
 
 /// The table and column of `ALTER TABLE ... RENAME [COLUMN] a TO b` (with the
 /// new name) or `ALTER TABLE ... DROP [COLUMN] a` (without one).
-fn changed_column(statement: &Statement) -> Option<(Name, String, Option<String>)> {
+fn changed_column(statement: &Statement) -> Option<(Name, String, ColumnChangeKind)> {
     let tokens = &statement.tokens;
     if !token_is(tokens, 0, "ALTER") || !token_is(tokens, 1, "TABLE") {
         return None;
     }
     let (table, mut index) = parse_name(tokens, 2)?;
     let dropped = token_is(tokens, index, "DROP");
-    if !dropped && (!token_is(tokens, index, "RENAME") || token_is(tokens, index + 1, "TO")) {
+    let added = token_is(tokens, index, "ADD");
+    if !dropped
+        && !added
+        && (!token_is(tokens, index, "RENAME") || token_is(tokens, index + 1, "TO"))
+    {
         return None;
     }
     index += 1 + usize::from(token_is(tokens, index + 1, "COLUMN"));
-    let from = identifier(tokens.get(index)?)?;
+    let column = identifier(tokens.get(index)?)?;
     if dropped {
-        return Some((table, from, None));
+        return Some((table, column, ColumnChangeKind::Dropped));
+    }
+    if added {
+        return Some((table, column, ColumnChangeKind::Added));
     }
     if !token_is(tokens, index + 1, "TO") {
         return None;
     }
-    Some((table, from, Some(identifier(tokens.get(index + 2)?)?)))
+    let to = identifier(tokens.get(index + 2)?)?;
+    Some((table, column, ColumnChangeKind::RenamedTo(to)))
 }
 
 /// Records a rebuild that a rename or a copy-back finished. If its drop had
@@ -1959,6 +2233,8 @@ impl RebuildCandidate {
             replacement_columns: renamed_before(self.create_statement_index)
                 .then(|| self.columns.clone())
                 .flatten(),
+            replacement_changes: (self.create_statement_index, drop.statement_index),
+            replacement_schema: Some(self.schema.clone()),
         })
     }
 
@@ -2078,6 +2354,14 @@ impl RebuildCandidate {
             original_table_parts: source.table.parts.clone(),
             original_schema: drop.table.as_ref().map(|(schema, _)| schema.clone()),
             replacement_columns,
+            replacement_changes: match kind {
+                RebuildKind::Recreate => (replacement_statement_index, completed.1),
+                _ => (self.create_statement_index, completed.1),
+            },
+            replacement_schema: match kind {
+                RebuildKind::Recreate => drop.table.as_ref().map(|(schema, _)| schema.clone()),
+                _ => Some(self.schema.clone()),
+            },
         }
     }
 }

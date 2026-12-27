@@ -288,6 +288,35 @@ fn missing_input_is_a_usage_error() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("provide a SQL file"));
 }
 
+#[test]
+fn version_prints_the_crate_version() {
+    let output = Command::new(env!("CARGO_BIN_EXE_sqlite-doctor"))
+        .arg("--version")
+        .output()
+        .expect("CLI should run");
+
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).expect("stdout should be UTF-8"),
+        format!("sqlite-doctor {}\n", env!("CARGO_PKG_VERSION"))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_argument_that_is_not_utf8_is_a_usage_error() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let output = Command::new(env!("CARGO_BIN_EXE_sqlite-doctor"))
+        .arg(OsStr::from_bytes(b"bad-\xff.sql"))
+        .output()
+        .expect("CLI should run");
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("is not valid UTF-8"));
+}
+
 fn json(output: &Output) -> Value {
     serde_json::from_slice(&output.stdout).expect("stdout should be JSON")
 }

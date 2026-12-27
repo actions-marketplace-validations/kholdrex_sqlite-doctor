@@ -1,0 +1,18 @@
+-- sqlite3 prints: replacement=2 during=0 after=1
+PRAGMA foreign_keys=ON;
+CREATE TABLE p(id INTEGER PRIMARY KEY);
+CREATE TABLE c(pid REFERENCES p(id) ON DELETE CASCADE,x);
+INSERT INTO p VALUES(1);
+INSERT INTO c VALUES(1,2);
+CREATE TABLE n AS SELECT * FROM p;
+SAVEPOINT s;
+DROP TABLE n;
+CREATE TABLE n(id INTEGER PRIMARY KEY);
+INSERT INTO n VALUES(2);
+DROP TABLE p;
+ALTER TABLE n RENAME TO p;
+SELECT 'replacement=' || id FROM p;
+SELECT 'during=' || count(*) FROM c;
+ROLLBACK TO s;
+RELEASE s;
+SELECT 'after=' || count(*) FROM c;

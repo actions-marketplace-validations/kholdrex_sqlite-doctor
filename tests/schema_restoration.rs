@@ -384,3 +384,34 @@ fn literal_index_keys_and_single_quoted_column_names_are_reported() {
     let quoted = "CREATE TABLE t(id, 'email' TEXT);\nCREATE INDEX idx ON t(email);\nCREATE TABLE n(id, 'email' TEXT);\nINSERT INTO n SELECT * FROM t;\nDROP TABLE t;\nALTER TABLE n RENAME TO t;\n";
     assert_eq!(diagnose(&scan_sql(quoted)).len(), 1);
 }
+
+#[test]
+fn repeated_if_not_exists_indexes_are_checked_in_polynomial_time() {
+    let mut sql = String::from("CREATE TABLE p(id);\n");
+    for _ in 0..50 {
+        sql.push_str("CREATE INDEX IF NOT EXISTS ix ON p(id);\nDROP INDEX ix;\n");
+    }
+    sql.push_str(
+        "CREATE INDEX IF NOT EXISTS ix ON p(id);\n\
+         BEGIN;\n\
+         CREATE TABLE p_new(id);\n\
+         INSERT INTO p_new SELECT * FROM p;\n\
+         DROP TABLE p;\n\
+         ALTER TABLE p_new RENAME TO p;\n\
+         COMMIT;\n",
+    );
+
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || sender.send(sqlite_doctor::check_sql(&sql)));
+    let findings = receiver
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("50 repetitions should be checked within 10 seconds");
+
+    assert_eq!(
+        findings
+            .iter()
+            .map(|finding| finding.hazard.code())
+            .collect::<Vec<_>>(),
+        ["SQLD003"]
+    );
+}

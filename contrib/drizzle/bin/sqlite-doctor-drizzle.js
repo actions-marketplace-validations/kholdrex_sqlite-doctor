@@ -16,8 +16,16 @@ at that revision, and checks the executed SQL with the sqlite-doctor binary.
   --driver better-sqlite3 confirm that better-sqlite3 runs the migrations when
                           @libsql/client is also installed
   --output <file>         keep the captured SQL in <file>
+  --fail-on <list>        fail only on these finding codes and, with rows, when a
+                          table has fewer rows after migrating, as in
+                          SQLD001,SQLD003,rows (default: every finding fails, and
+                          lost rows do not). Row counts are compared by table
+                          name: a table name absent after migrating is
+                          ignored, and a deletion that inserts make up for
+                          passes.
 
-Exit status: 0 nothing found, 1 findings, 2 the check is incomplete or failed.`;
+Exit status: 0 nothing fails the check, 1 something does, 2 the check is
+incomplete or failed.`;
 
 let values;
 try {
@@ -30,6 +38,7 @@ try {
       "foreign-keys": { type: "string" },
       driver: { type: "string" },
       output: { type: "string" },
+      "fail-on": { type: "string", multiple: true },
       help: { type: "boolean", short: "h" },
     },
   }));
@@ -50,6 +59,7 @@ const foreignKeys = values["foreign-keys"];
 if (foreignKeys !== undefined && !["on", "off"].includes(foreignKeys)) fail("--foreign-keys must be on or off");
 if (values.driver !== undefined && values.driver !== "better-sqlite3") fail("--driver supports only better-sqlite3");
 if (values.database && values.base) fail("pass either --database or --base");
+if ((values["fail-on"] ?? []).length > 1) fail("give --fail-on once, with a comma-separated list");
 
 try {
   process.exitCode = await check({
@@ -60,6 +70,7 @@ try {
     foreignKeys: foreignKeys === undefined ? undefined : foreignKeys === "on",
     driver: values.driver,
     output: values.output,
+    failOn: values["fail-on"]?.[0],
   });
 } catch (error) {
   fail(error instanceof CheckError ? error.message : `${error.name}: ${error.message}`);

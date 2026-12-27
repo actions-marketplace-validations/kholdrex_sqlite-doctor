@@ -6,13 +6,104 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-No changes to the Rust library or CLI since 0.3.0.
+## [0.5.0] - 2026-12-27
+
+Adds `SQLD004`. The library API is unchanged from 0.4.0 apart from the new
+`HazardId::DeleteActionChangedByRebuild` variant; `HazardId` is
+`#[non_exhaustive]`, so matches on it already have a wildcard arm.
+
+### Added
+
+- `SQLD004`: the table that replaces a rebuilt one declares one of its
+  foreign keys, on the same columns and to the same parent columns, with
+  another `ON DELETE` action than the original's `CASCADE`, `SET NULL` or
+  `SET DEFAULT`. Alembic's `batch_alter_table`, when it reflects an inline
+  reference, and Django 6.0.9 with `CASCADE` turn the rebuilt table's own
+  `ON DELETE CASCADE` into `NO ACTION`; the rows are kept, so row counts
+  and `PRAGMA foreign_key_check` show nothing. Across the study's 5,103
+  published matrix cells and 2,160 cells re-run on Alembic 1.20.1 and
+  Django 6.1.4 and 6.0.9, `SQLD004` reports all 270 cases where `CASCADE`
+  became `NO ACTION`, at the replacement's foreign key, and no other case;
+  every other finding is unchanged.
+
+## [0.4.0] - 2026-12-27
+
+Fixes in the scanner found by a review: a crash, exponential time and
+rebuilds it did not report. The library API is unchanged from 0.3.0.
+Across 1,768 SQL inputs from the test fixtures, the study's harness and the
+review's regression cases, the only finding 0.4.0 drops is for
+`PRAGMA foreign_keys = 0.0`, which SQLite reads as off.
+
+### Added
+
+- `sqlite-doctor --version` (or `-V`) prints the version.
+
+### Fixed
+
+- Input that declares an index or trigger with `IF NOT EXISTS` many times
+  under one name, dropping it in between, no longer takes exponential time:
+  50 such pairs took longer than any CI timeout and now take milliseconds.
+  The findings are unchanged.
+- A command-line argument that is not valid UTF-8 is a usage error (exit
+  code `2`) instead of a crash.
+- Rebuilds that lose rows are reported when a `DROP COLUMN` of the
+  referencing column was rolled back, when the referencing column was
+  renamed before a column with its old name was dropped, when the child
+  table was renamed after its referencing column, and when the dropped
+  column may have belonged to a temp or attached table of the dependent's
+  name.
+- Columns that `ALTER TABLE ... ADD COLUMN` gives the replacement count
+  when checking for lost indexes.
+- `PRAGMA foreign_keys` values are read as SQLite reads them: numbers with
+  a decimal point or an exponent, hexadecimal numbers, numbers above 255,
+  and quoted values such as `'0.0'` or `'+1'`. `PRAGMA foreign_keys = 0.0`
+  before a rebuild no longer reports a cascade SQLite does not run, and
+  inside a transaction it is reported as ignored.
 
 ## Adapters
 
 The Rails gem `sqlite_doctor` and the npm package `sqlite-doctor-drizzle` live
 in `contrib/` and have their own version numbers. Both need the
 `sqlite-doctor` binary 0.3.0 or newer.
+
+### `sqlite_doctor` gem 0.5.0 - 2026-12-27
+
+#### Added
+
+- `FAIL_ON` for `bin/rails sqlite_doctor:check` chooses what fails the
+  check: finding codes, and `rows` for a table that has fewer rows after
+  migrating, as in `FAIL_ON=SQLD001,SQLD003,rows`. That list lets a rebuild
+  whose only finding is `SQLD002`, which the rebuilds Rails generates inside
+  its migration transaction get, pass, and fails a migration that deleted
+  rows even when no finding explains why. Row counts are compared by table
+  name before and after all pending migrations: a table name absent after
+  migrating is ignored, a table renamed away counts as lost rows if a table with fewer
+  rows takes its name, and a deletion that inserts make up for passes.
+  Without `FAIL_ON`
+  every finding fails the check and lost rows do not, as before.
+
+#### Fixed
+
+- The check exits `2` when the capture recorded a failed migration or an
+  incomplete capture, even if the scanner's output says the check is
+  complete, as can happen when two checks write the same `OUTPUT` file.
+
+### `sqlite-doctor-drizzle` 0.2.0 - 2026-12-27
+
+#### Added
+
+- `--fail-on` chooses what fails the check, as `FAIL_ON` does in the gem:
+  `--fail-on SQLD001,SQLD003,rows` lets the `SQLD002` of Drizzle's
+  generated rebuilds pass and fails a migration that deleted rows. Given
+  twice, it is a usage error.
+
+#### Fixed
+
+- `--base` makes the check incomplete (exit code `2`) when a migration file
+  added since the base revision is skipped by the migrator because its
+  journal `when` is not later than the newest one it has run, and names its
+  journal tag and `when`. Such a file used to pass the check without being
+  run.
 
 ### `sqlite_doctor` gem 0.4.3 - 2026-12-27
 
@@ -190,7 +281,9 @@ builds used in the research paper; they are not releases.
 The "Known gaps" item under Limits in the README lists the inputs this
 version does not read correctly.
 
-[Unreleased]: https://github.com/kholdrex/sqlite-doctor/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/kholdrex/sqlite-doctor/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/kholdrex/sqlite-doctor/compare/v0.4.0...v0.5.0
+[0.4.0]: https://github.com/kholdrex/sqlite-doctor/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/kholdrex/sqlite-doctor/compare/v0.2.0...v0.3.0
 [0.3.0-rc.1]: https://github.com/kholdrex/sqlite-doctor/compare/v0.2.0...v0.3.0-rc.1
 [0.2.0]: https://github.com/kholdrex/sqlite-doctor/compare/v0.1.0...v0.2.0

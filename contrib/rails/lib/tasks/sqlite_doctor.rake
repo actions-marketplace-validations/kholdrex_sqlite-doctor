@@ -1,8 +1,12 @@
 # bin/rails sqlite_doctor:check [BASE=<git revision>] [DATABASE=<name>] [OUTPUT=tmp/migration.sql]
+#                                [FAIL_ON=SQLD001,SQLD003,rows]
 #   Runs the pending migrations on a copy of the SQLite database, or with BASE
 #   on a database built from the schema at that revision, and scans the SQL
-#   with the sqlite-doctor binary. Exits 1 with findings and 2 when the check
-#   is incomplete or fails; on success it returns, so later tasks still run.
+#   with the sqlite-doctor binary. Exits 1 when a finding fails the check
+#   (any finding, or with FAIL_ON the listed codes and, for rows, a table
+#   name with fewer rows after migrating; a table name absent after
+#   migrating is ignored) and 2 when the check is incomplete or fails;
+#   otherwise it returns, so later tasks still run.
 # bin/rails sqlite_doctor:capture [DATABASE=<name>] [OUTPUT=tmp/migration.sql]
 #   Only writes the captured SQL.
 
@@ -64,7 +68,8 @@ module SqliteDoctor
 end
 
 namespace :sqlite_doctor do
-  desc "Check pending migrations for SQLite rebuilds that lose rows (BASE=git revision, DATABASE=name, OUTPUT=file)"
+  desc "Check pending migrations for SQLite rebuilds that lose rows " \
+       "(BASE=git revision, DATABASE=name, OUTPUT=file, FAIL_ON=SQLD001,SQLD003,rows)"
   task check: "db:load_config" do
     status =
       begin
@@ -83,7 +88,8 @@ namespace :sqlite_doctor do
           root: Rails.root.to_s,
           output: ENV["OUTPUT"],
           name: config.name,
-          env_name: config.env_name
+          env_name: config.env_name,
+          fail_on: ENV.fetch("FAIL_ON", nil)
         )
       rescue SqliteDoctor::Check::Error, SqliteDoctor::Capture::Refused, ArgumentError => e
         SqliteDoctor::Tasks.fail_with(e)
