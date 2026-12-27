@@ -101,6 +101,122 @@ fn an_index_that_is_kept_or_dropped_on_purpose_is_not_reported() {
 }
 
 #[test]
+fn a_delete_action_the_rebuild_drops_is_reported_at_both_foreign_keys() {
+    // (line of the replacement's foreign key, line of the original's)
+    let expected: &[(&str, &[(usize, usize)])] = &[
+        ("action_lost_on_one_of_two_parent_columns", &[(4, 3)]),
+        (
+            "actions_swapped_between_two_keys_to_the_same_parent",
+            &[(4, 3), (4, 3)],
+        ),
+        ("cascade_becomes_set_null", &[(4, 3)]),
+        (
+            "column_with_the_action_dropped_and_added_back_without_it",
+            &[(6, 3)],
+        ),
+        (
+            "implicit_and_explicit_parent_columns_side_by_side",
+            &[(8, 5)],
+        ),
+        (
+            "one_of_two_keys_to_the_same_parent_loses_its_action",
+            &[(4, 3)],
+        ),
+        (
+            "parent_renamed_after_the_replacement_was_declared",
+            &[(5, 4)],
+        ),
+        (
+            "recreated_table_references_the_parent_without_an_action",
+            &[(6, 3)],
+        ),
+        ("referencing_column_renamed_before_the_rebuild", &[(5, 3)]),
+        ("renamed_away_and_replaced_without_the_action", &[(5, 3)]),
+        (
+            "replacement_references_the_parent_without_an_action",
+            &[(4, 3)],
+        ),
+        ("set_null_becomes_cascade", &[(4, 3)]),
+        (
+            "set_null_becomes_no_action_in_a_table_constraint",
+            &[(4, 3)],
+        ),
+        ("table_constraints_without_a_comma_between_them", &[(4, 3)]),
+    ];
+    let fixtures = fixtures("lost_delete_action");
+    assert_eq!(fixtures.len(), expected.len());
+    for (path, sql) in fixtures {
+        assert!(sql.starts_with("-- sqlite3 prints: on_delete="), "{path}");
+        let name = path
+            .rsplit('/')
+            .next()
+            .expect("file name")
+            .trim_end_matches(".sql");
+        let (_, lines) = expected
+            .iter()
+            .find(|(fixture, _)| *fixture == name)
+            .unwrap_or_else(|| panic!("no expected lines for {path}"));
+        let mut found: Vec<_> = findings(&sql, HazardId::DeleteActionChangedByRebuild)
+            .iter()
+            .map(|finding| {
+                (
+                    finding.line,
+                    finding.related_line.expect("the original foreign key"),
+                )
+            })
+            .collect();
+        found.sort();
+        assert_eq!(found, lines.to_vec(), "{path}");
+    }
+}
+
+#[test]
+fn each_foreign_key_that_changes_its_action_is_reported_on_its_own() {
+    let sql = fixture("lost_delete_action/actions_swapped_between_two_keys_to_the_same_parent.sql");
+    let changed = findings(&sql, HazardId::DeleteActionChangedByRebuild);
+
+    assert_eq!(changed.len(), 2);
+    assert!(
+        changed
+            .iter()
+            .any(|finding| finding.detail.contains("`c` (a)"))
+    );
+    assert!(
+        changed
+            .iter()
+            .any(|finding| finding.detail.contains("`c` (b)"))
+    );
+}
+
+#[test]
+fn a_changed_delete_action_sqld004_cannot_place_is_left_unreported() {
+    // Each of these changes an ON DELETE action, in a way the README lists
+    // as not checked: the match would be in doubt.
+    for (path, sql) in fixtures("skipped_delete_action") {
+        assert!(
+            !sql.starts_with("-- sqlite3 prints: on_delete=none"),
+            "{path}"
+        );
+        assert_eq!(
+            findings(&sql, HazardId::DeleteActionChangedByRebuild).len(),
+            0,
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn a_delete_action_the_rebuild_keeps_or_removes_on_purpose_is_not_reported() {
+    for (path, sql) in fixtures("no_lost_delete_action") {
+        assert_eq!(
+            findings(&sql, HazardId::DeleteActionChangedByRebuild).len(),
+            0,
+            "{path}"
+        );
+    }
+}
+
+#[test]
 fn a_renamed_parent_is_matched_by_its_new_name() {
     let sql = fixture("cascade/parent_renamed_before_rebuild.sql");
     let cascade = &findings(&sql, HazardId::DeleteActionOnRebuild)[0];

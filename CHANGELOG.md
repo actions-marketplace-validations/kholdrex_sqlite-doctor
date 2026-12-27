@@ -6,6 +6,20 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `SQLD004`: the table that replaces a rebuilt one declares one of its
+  foreign keys, on the same columns and to the same parent columns, with
+  another `ON DELETE` action than the original's `CASCADE`, `SET NULL` or
+  `SET DEFAULT`. Alembic's `batch_alter_table`, when it reflects an inline
+  reference, and Django 6.0.9 with `CASCADE` turn the rebuilt table's own
+  `ON DELETE CASCADE` into `NO ACTION`; the rows are kept, so row counts
+  and `PRAGMA foreign_key_check` show nothing. Across the study's 5,103
+  published matrix cells and 2,160 cells re-run on Alembic 1.20.1 and
+  Django 6.1.4 and 6.0.9, `SQLD004` reports all 270 cases where `CASCADE`
+  became `NO ACTION`, at the replacement's foreign key, and no other case;
+  every other finding is unchanged.
+
 ## [0.4.0] - 2026-12-27
 
 Fixes in the scanner found by a review: a crash, exponential time and
