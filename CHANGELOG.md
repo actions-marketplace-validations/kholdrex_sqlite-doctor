@@ -39,7 +39,7 @@ The Rails gem `sqlite_doctor` and the npm package `sqlite-doctor-drizzle` live
 in `contrib/` and have their own version numbers. Both need the
 `sqlite-doctor` binary 0.3.0 or newer.
 
-### Unreleased in the adapters
+### `sqlite_doctor` gem 0.5.0 and `sqlite-doctor-drizzle` 0.2.0 - unreleased
 
 #### Added
 
