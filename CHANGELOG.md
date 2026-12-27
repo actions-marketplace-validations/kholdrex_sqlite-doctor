@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-27
+
+Fixes in the scanner found by a review: a crash, exponential time and
+rebuilds it did not report. The library API is unchanged from 0.3.0.
+Across 1,768 SQL inputs from the test fixtures, the study's harness and the
+review's regression cases, the only finding 0.4.0 drops is for
+`PRAGMA foreign_keys = 0.0`, which SQLite reads as off.
+
 ### Added
 
 - `sqlite-doctor --version` (or `-V`) prints the version.
@@ -24,9 +32,8 @@ All notable changes to this project are documented here. The format follows
   table was renamed after its referencing column, and when the dropped
   column may have belonged to a temp or attached table of the dependent's
   name.
-- An index lost in a rebuild is reported when an `ALTER TABLE ... ADD
-  COLUMN` gives the replacement the indexed column before the rebuild
-  completes.
+- Columns that `ALTER TABLE ... ADD COLUMN` gives the replacement count
+  when checking for lost indexes.
 - `PRAGMA foreign_keys` values are read as SQLite reads them: numbers with
   a decimal point or an exponent, hexadecimal numbers, numbers above 255,
   and quoted values such as `'0.0'` or `'+1'`. `PRAGMA foreign_keys = 0.0`
@@ -39,26 +46,44 @@ The Rails gem `sqlite_doctor` and the npm package `sqlite-doctor-drizzle` live
 in `contrib/` and have their own version numbers. Both need the
 `sqlite-doctor` binary 0.3.0 or newer.
 
-### `sqlite_doctor` gem 0.5.0 and `sqlite-doctor-drizzle` 0.2.0 - unreleased
+### `sqlite_doctor` gem 0.5.0 - 2026-12-27
 
 #### Added
 
-- `FAIL_ON` for `bin/rails sqlite_doctor:check` and `--fail-on` for
-  `sqlite-doctor-drizzle` choose what fails the check: finding codes, and
-  `rows` for a table that has fewer rows after migrating, as in
-  `SQLD001,SQLD003,rows`. That list lets a rebuild whose only finding is
-  `SQLD002`, which the rebuilds Rails and Drizzle generate inside a
-  transaction get, pass, and fails a migration that deleted rows even when
-  no finding explains why. Tables dropped or renamed, and rows replaced one
-  for one, do not count as lost rows. Without the list every finding fails
-  the check and lost rows do not, as before.
+- `FAIL_ON` for `bin/rails sqlite_doctor:check` chooses what fails the
+  check: finding codes, and `rows` for a table that has fewer rows after
+  migrating, as in `FAIL_ON=SQLD001,SQLD003,rows`. That list lets a rebuild
+  whose only finding is `SQLD002`, which the rebuilds Rails generates inside
+  its migration transaction get, pass, and fails a migration that deleted
+  rows even when no finding explains why. Row counts are compared by table
+  name before and after all pending migrations: a table name absent after
+  migrating is ignored, a table renamed away counts as lost rows if a table with fewer
+  rows takes its name, and a deletion that inserts make up for passes.
+  Without `FAIL_ON`
+  every finding fails the check and lost rows do not, as before.
 
 #### Fixed
 
-- `sqlite-doctor-drizzle --base` makes the check incomplete (exit code `2`)
-  when a migration file added since the base revision is skipped by the
-  migrator because its journal `when` is not later than the newest one it
-  has run. Such a file used to pass the check without being run.
+- The check exits `2` when the capture recorded a failed migration or an
+  incomplete capture, even if the scanner's output says the check is
+  complete, as can happen when two checks write the same `OUTPUT` file.
+
+### `sqlite-doctor-drizzle` 0.2.0 - 2026-12-27
+
+#### Added
+
+- `--fail-on` chooses what fails the check, as `FAIL_ON` does in the gem:
+  `--fail-on SQLD001,SQLD003,rows` lets the `SQLD002` of Drizzle's
+  generated rebuilds pass and fails a migration that deleted rows. Given
+  twice, it is a usage error.
+
+#### Fixed
+
+- `--base` makes the check incomplete (exit code `2`) when a migration file
+  added since the base revision is skipped by the migrator because its
+  journal `when` is not later than the newest one it has run, and names its
+  journal tag and `when`. Such a file used to pass the check without being
+  run.
 
 ### `sqlite_doctor` gem 0.4.3 - 2026-12-27
 
@@ -236,7 +261,8 @@ builds used in the research paper; they are not releases.
 The "Known gaps" item under Limits in the README lists the inputs this
 version does not read correctly.
 
-[Unreleased]: https://github.com/kholdrex/sqlite-doctor/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/kholdrex/sqlite-doctor/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/kholdrex/sqlite-doctor/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/kholdrex/sqlite-doctor/compare/v0.2.0...v0.3.0
 [0.3.0-rc.1]: https://github.com/kholdrex/sqlite-doctor/compare/v0.2.0...v0.3.0-rc.1
 [0.2.0]: https://github.com/kholdrex/sqlite-doctor/compare/v0.1.0...v0.2.0

@@ -19,8 +19,10 @@ at that revision, and checks the executed SQL with the sqlite-doctor binary.
   --fail-on <list>        fail only on these finding codes and, with rows, when a
                           table has fewer rows after migrating, as in
                           SQLD001,SQLD003,rows (default: every finding fails, and
-                          lost rows do not). Tables dropped or renamed, and rows
-                          replaced one for one, do not count as lost rows.
+                          lost rows do not). Row counts are compared by table
+                          name: a table name absent after migrating is
+                          ignored, and a deletion that inserts make up for
+                          passes.
 
 Exit status: 0 nothing fails the check, 1 something does, 2 the check is
 incomplete or failed.`;

@@ -14,7 +14,7 @@ The `sqlite-doctor` binary (0.3.0 or newer) must be on `PATH` or named by `SQLIT
 fails the check, `1` something does, `2` the check is incomplete or failed. By default every finding fails it; in
 CI, `--fail-on SQLD001,SQLD003,rows` (from 0.2.0) fails on rebuilds that can delete or change child rows or drop
 indexes and triggers, and on a table that has fewer rows after migrating, and lets the `SQLD002` that Drizzle's
-generated rebuilds get pass. Tables dropped or renamed, and rows replaced one
-for one, do not count as lost rows. With `--base`, a migration added since that revision whose journal `when` is not
+generated rebuilds get pass. Row counts are compared by table name, so a table name absent after migrating is
+ignored and a deletion that inserts make up for passes. With `--base`, a migration added since that revision whose journal `when` is not
 later than the newest one already run is skipped by the migrator, and from 0.2.0 the check reports it as incomplete. Run `npx sqlite-doctor-drizzle --help` for the options
 and see the [Drizzle section](https://github.com/kholdrex/sqlite-doctor#drizzle) of the main README.

@@ -16,12 +16,12 @@ All of them need the `sqlite-doctor` binary:
 
 ```bash
 cargo install sqlite-doctor
-sqlite-doctor --help
+sqlite-doctor --version
 ```
 
 Release archives for Linux x86_64 and macOS arm64, with SHA-256 checksums, are on the
 [releases page](https://github.com/kholdrex/sqlite-doctor/releases), and `cargo binstall sqlite-doctor` installs
-one without compiling. In GitHub Actions on those runners, `kholdrex/sqlite-doctor@v0.3.0` installs the 0.3.0
+one without compiling. In GitHub Actions on those runners, `kholdrex/sqlite-doctor@v0.4.0` installs the 0.4.0
 binary after checking its SHA-256. Building from source needs Rust 1.88 or newer.
 
 `sqlite-doctor input.sql` scans one SQL input; pass `-` to read from stdin and add `--format json` for CI. Exit
@@ -169,11 +169,13 @@ It needs the `sqlite-doctor` binary, 0.3.0 or newer, on `PATH` or named by `SQLI
 to start, Rails ends the command before the check runs, with its own exit code. It prints each finding
 with the migration it came from. It exits `1` when something fails the check and `2` when the check is incomplete
 or fails; otherwise it returns, so Rake tasks that depend on it still run. By default every finding fails the
-check. From gem 0.5.0 (not released yet), `FAIL_ON=SQLD001,SQLD003,rows` fails it only on those codes and, for
+check. From gem 0.5.0, `FAIL_ON=SQLD001,SQLD003,rows` fails it only on those codes and, for
 `rows`, on a table that has fewer rows after migrating; that lets the `SQLD002` of the rebuilds Rails generates in
 its default migration transaction pass, and catches a migration that deleted rows for a reason no finding names.
-Tables dropped or renamed, and rows replaced one for one, do not count as lost rows. Set `FAIL_ON` on the step that
-runs the check, since other tools may read a variable of that name. `OUTPUT=tmp/migration.sql` keeps the
+Row counts are compared by table name before and after all pending migrations: a table name absent after
+migrating is ignored, a table renamed away counts as lost rows if a table with fewer rows takes its name, and a
+deletion that inserts make up for passes. Set `FAIL_ON` on the step that runs the check, since other tools may
+read a variable of that name. `OUTPUT=tmp/migration.sql` keeps the
 captured SQL; `bin/rails sqlite_doctor:capture OUTPUT=...` only writes it. An app that migrates more than one
 database in the current environment must name one with `DATABASE=<name>`; the others are not checked.
 
@@ -184,7 +186,7 @@ instead, from the GitHub event:
 - uses: actions/checkout@v4
   with:
     fetch-depth: 0
-- uses: kholdrex/sqlite-doctor@v0.3.0
+- uses: kholdrex/sqlite-doctor@v0.4.0
 - run: bin/rails sqlite_doctor:check
   env:
     BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
@@ -262,7 +264,7 @@ npx sqlite-doctor-drizzle --database sqlite.db
 It needs the `sqlite-doctor` binary, 0.3.0 or newer, on `PATH` or named by `SQLITE_DOCTOR`, and `drizzle-orm`
 0.45 with `better-sqlite3` in the project. Each finding names the migration file and line, for example
 `--> drizzle/0001_name_required.sql:8`. It exits `1` when something fails the check and `2` when the check is
-incomplete or fails. By default every finding fails it; from 0.2.0 (not released yet),
+incomplete or fails. By default every finding fails it; from 0.2.0,
 `--fail-on SQLD001,SQLD003,rows` works as `FAIL_ON` does for Rails and lets the `SQLD002` that Drizzle's generated
 rebuilds get pass. The database file is only read;
 `--output capture.sql` keeps the captured SQL.
@@ -276,7 +278,7 @@ branch that was merged late, would never run; from 0.2.0 the check reports it an
 - uses: actions/checkout@v4
   with:
     fetch-depth: 0
-- uses: kholdrex/sqlite-doctor@v0.3.0
+- uses: kholdrex/sqlite-doctor@v0.4.0
 - run: npx sqlite-doctor-drizzle --base "$BASE" --fail-on SQLD001,SQLD003,rows
   env:
     BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
@@ -294,7 +296,7 @@ migrations differently, so with `@libsql/client` in the project the check stops 
 Without an adapter, scan one input that matches what runs, for example in CI:
 
 ```yaml
-- uses: kholdrex/sqlite-doctor@v0.3.0
+- uses: kholdrex/sqlite-doctor@v0.4.0
 - run: sqlite-doctor --format json migration-check.sql
 ```
 
