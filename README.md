@@ -122,6 +122,7 @@ same when a column is made `NOT NULL`. In both, the migration reports success.
 | `SQLD001` | A table is rebuilt while a table created earlier in the input, or given a column by `ALTER TABLE ... ADD COLUMN`, references it with `ON DELETE CASCADE`, `SET NULL` or `SET DEFAULT`. Reported unless the input turns foreign keys off before the drop, or drops that child table first. |
 | `SQLD002` | `PRAGMA foreign_keys` is changed inside a transaction, where SQLite ignores the change. |
 | `SQLD003` | An index or trigger created on a table before the rebuild is not created again afterwards. |
+| `SQLD004` | The rebuilt table had a foreign key with `ON DELETE CASCADE`, `SET NULL` or `SET DEFAULT`, and the table that replaces it declares the same foreign key, on the same columns and to the same table, with another action. Deleting a row of the referenced table then does something else to the rows that point at it: with `NO ACTION` or `RESTRICT` it can fail with a foreign key violation, at the end of the statement or, for a deferred constraint, at `COMMIT`. A replacement that leaves the foreign key out is not reported, since that is how one is dropped on purpose; an action changed on purpose is reported. From sqlite-doctor 0.5.0 (not released yet). |
 
 To rebuild a table safely, follow SQLite's order:
 
@@ -139,6 +140,19 @@ For `SQLD003`, recreate the index or trigger after the rebuild, or drop it first
 index on a plain column that the rebuilt table no longer has is not reported, because `remove_column` and
 `remove_reference` drop that index on purpose. Expression indexes, and tables whose column list can't be read,
 are still reported.
+
+For `SQLD004`, declare the foreign key with its original `ON DELETE` action on the replacement table. If the
+new action is intended, check what deleting a row of the referenced table now does; the finding stays for that
+rebuild. Once a sqlite-doctor release with `SQLD004` is installed, add it to `FAIL_ON` or `--fail-on`. A rebuild where
+`CREATE TABLE IF NOT EXISTS`, which may have done nothing, declares the original or the replacement is not checked
+for `SQLD004`, nor is a foreign key that references its own table, one whose parent is renamed between the drop
+and the step that puts the replacement in place, one whose parent columns are renamed, or one a `DROP COLUMN` may
+have removed. Nor are inputs that attach a database, rebuilds of a table whose name a temp table has had, rebuilds
+whose drop a rollback undid before the replacement took its place, a parent with more than one possible name, or a
+foreign key that more than one declaration on either side could match. A parent named without a column list and
+one with a column list are not taken for the same foreign key. Foreign keys are matched by column name, so a
+rebuild that renames referencing columns only in the copy's column lists, and gives an old name to another
+foreign key, can be reported against the wrong one.
 
 Example that reports `SQLD003`, because SQLite drops `idx_users_email` together with `users`:
 
