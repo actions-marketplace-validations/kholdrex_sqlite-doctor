@@ -1,0 +1,13 @@
+-- sqlite3 prints: index=0
+CREATE TABLE p(id,v);
+CREATE UNIQUE INDEX ix ON p(v);
+INSERT INTO p VALUES(1,9);
+CREATE TABLE h AS SELECT id FROM p;
+CREATE TABLE n AS SELECT * FROM p;
+DROP TABLE p;
+BEGIN;
+CREATE TABLE p(id);
+INSERT INTO p AS dst SELECT * FROM h;
+ROLLBACK;
+ALTER TABLE n RENAME TO p;
+SELECT 'index=' || count(*) FROM main.sqlite_schema WHERE name = 'ix';
