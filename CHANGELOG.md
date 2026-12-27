@@ -6,7 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-No changes to the Rust library or CLI since 0.3.0.
+### Added
+
+- `sqlite-doctor --version` (or `-V`) prints the version.
+
+### Fixed
+
+- Input that declares an index or trigger with `IF NOT EXISTS` many times
+  under one name, dropping it in between, no longer takes exponential time:
+  50 such pairs took longer than any CI timeout and now take milliseconds.
+  The findings are unchanged.
+- A command-line argument that is not valid UTF-8 is a usage error (exit
+  code `2`) instead of a crash.
 
 ## Adapters
 

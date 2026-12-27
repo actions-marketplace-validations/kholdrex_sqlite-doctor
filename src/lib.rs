@@ -176,9 +176,11 @@ pub fn diagnose(report: &ScanReport) -> Vec<Finding> {
         }
     }
 
+    let created_if_gone = creations(report, true);
+    let created_if_present = creations(report, false);
     for rebuild in &report.rebuilds {
         let at = rebuild.drop_statement_index;
-        for schema_object in &report.schema_objects {
+        for (object_index, schema_object) in report.schema_objects.iter().enumerate() {
             let tables = tables_at(report, schema_object, at).names;
             if !exists_at(report, schema_object, at, false)
                 || !in_schema_of(rebuild, &schema_object.table_schema)
@@ -193,39 +195,43 @@ pub fn diagnose(report: &ScanReport) -> Vec<Finding> {
             };
 
             // Skipped only when the earlier object is certainly still there.
-            if !created(report, schema_object, true) {
+            if !created_if_gone[object_index] {
                 continue;
             }
 
-            let restored = report.schema_objects.iter().any(|candidate| {
-                let restored_before_rename = rebuild.kind == RebuildKind::Rename
-                    && candidate.statement_index > at
-                    && candidate.statement_index < rebuild.replacement_statement_index
-                    && name_parts_match(&candidate.table_parts, &rebuild.temporary_table_parts);
-                // Only while the replacement table exists: a later rebuild
-                // of the same table starts from a table without the object.
-                let restored_after_rename = candidate.statement_index
-                    > rebuild.replacement_statement_index
-                    && replacement_names_at(report, rebuild, candidate.statement_index)
-                        .iter()
-                        .any(|table| {
-                            name_parts_match(
-                                effective_table_parts(candidate, &report.rebuilds),
-                                table,
-                            )
-                        })
-                    && !dropped_between(report, rebuild, candidate.statement_index);
-                // A rollback that takes the restoration with it leaves the
-                // object missing, unless it also undoes the drop.
-                let kept = candidate
-                    .undone_at
-                    .is_none_or(|undone| drop_undone_at(report, rebuild) == Some(undone));
-                same_object(candidate)
-                    && kept
-                    && !candidate.table_shadowed
-                    && (restored_before_rename || restored_after_rename)
-                    && created(report, candidate, false)
-            });
+            let restored = report
+                .schema_objects
+                .iter()
+                .enumerate()
+                .any(|(index, candidate)| {
+                    let restored_before_rename = rebuild.kind == RebuildKind::Rename
+                        && candidate.statement_index > at
+                        && candidate.statement_index < rebuild.replacement_statement_index
+                        && name_parts_match(&candidate.table_parts, &rebuild.temporary_table_parts);
+                    // Only while the replacement table exists: a later rebuild
+                    // of the same table starts from a table without the object.
+                    let restored_after_rename = candidate.statement_index
+                        > rebuild.replacement_statement_index
+                        && replacement_names_at(report, rebuild, candidate.statement_index)
+                            .iter()
+                            .any(|table| {
+                                name_parts_match(
+                                    effective_table_parts(candidate, &report.rebuilds),
+                                    table,
+                                )
+                            })
+                        && !dropped_between(report, rebuild, candidate.statement_index);
+                    // A rollback that takes the restoration with it leaves the
+                    // object missing, unless it also undoes the drop.
+                    let kept = candidate
+                        .undone_at
+                        .is_none_or(|undone| drop_undone_at(report, rebuild) == Some(undone));
+                    same_object(candidate)
+                        && kept
+                        && !candidate.table_shadowed
+                        && (restored_before_rename || restored_after_rename)
+                        && created_if_present[index]
+                });
             if restored {
                 continue;
             }
@@ -405,19 +411,28 @@ fn drop_undone_at(report: &ScanReport, rebuild: &RebuildSequence) -> Option<usiz
         .and_then(|change| change.undone_at)
 }
 
-/// Whether the declaration created the object. IF NOT EXISTS does nothing
-/// while an object of that name exists, and SQLite keeps the first definition.
-/// Where the scanner cannot tell whether the earlier object is still there,
-/// `assume_gone` decides.
-fn created(report: &ScanReport, schema_object: &SchemaObject, assume_gone: bool) -> bool {
-    !schema_object.if_not_exists
-        || !report.schema_objects.iter().any(|earlier| {
-            earlier.kind == schema_object.kind
-                && earlier.identity == schema_object.identity
-                && earlier.statement_index < schema_object.statement_index
-                && created(report, earlier, assume_gone)
-                && exists_at(report, earlier, schema_object.statement_index, assume_gone)
-        })
+/// Whether each declaration in `report.schema_objects` created its object.
+/// IF NOT EXISTS does nothing while an object of that name exists, and SQLite
+/// keeps the first definition. Where the scanner cannot tell whether the
+/// earlier object is still there, `assume_gone` decides. Declarations are
+/// decided in statement order, so each earlier one is decided once.
+fn creations(report: &ScanReport, assume_gone: bool) -> Vec<bool> {
+    let objects = &report.schema_objects;
+    let mut order: Vec<usize> = (0..objects.len()).collect();
+    order.sort_by_key(|&index| objects[index].statement_index);
+    let mut created = vec![false; objects.len()];
+    for &index in &order {
+        let schema_object = &objects[index];
+        created[index] = !schema_object.if_not_exists
+            || !objects.iter().enumerate().any(|(earlier_index, earlier)| {
+                earlier.kind == schema_object.kind
+                    && earlier.identity == schema_object.identity
+                    && earlier.statement_index < schema_object.statement_index
+                    && created[earlier_index]
+                    && exists_at(report, earlier, schema_object.statement_index, assume_gone)
+            });
+    }
+    created
 }
 
 /// Whether an index or trigger is there when statement `at` runs: created and

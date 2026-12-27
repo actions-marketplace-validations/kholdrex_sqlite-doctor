@@ -13,7 +13,18 @@ enum OutputFormat {
 }
 
 fn main() -> ExitCode {
-    match run(std::env::args().skip(1).collect()) {
+    let arguments = std::env::args_os()
+        .skip(1)
+        .map(|argument| {
+            argument.into_string().map_err(|argument| {
+                format!(
+                    "argument `{}` is not valid UTF-8",
+                    argument.to_string_lossy()
+                )
+            })
+        })
+        .collect::<Result<Vec<_>, _>>();
+    match arguments.and_then(run) {
         Ok(code) => ExitCode::from(code),
         Err(message) => {
             eprintln!("sqlite-doctor: {message}");
@@ -34,6 +45,10 @@ fn run(arguments: Vec<String>) -> Result<u8, String> {
         match arguments[index].as_str() {
             "--help" | "-h" => {
                 print_help();
+                return Ok(0);
+            }
+            "--version" | "-V" => {
+                println!("sqlite-doctor {}", env!("CARGO_PKG_VERSION"));
                 return Ok(0);
             }
             "--format" => {
@@ -166,6 +181,7 @@ fn print_json(source: &str, findings: &[Finding], directives: &Directives) {
 
 fn print_help() {
     println!("sqlite-doctor [--format human|json] <SQL_FILE|->");
+    println!("sqlite-doctor --version");
     println!(
         "Checks SQLite migration SQL for table rebuilds that can delete or change dependent rows,"
     );
