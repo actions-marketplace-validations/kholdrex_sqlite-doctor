@@ -29,6 +29,7 @@
 //! [`HazardId::code`], not by casting it to an integer. Hazard codes stay
 //! fixed; the `detail` and `remediation` texts may be reworded.
 
+use std::cell::LazyCell;
 use std::fmt;
 
 #[doc(hidden)]
@@ -176,8 +177,9 @@ pub fn diagnose(report: &ScanReport) -> Vec<Finding> {
         }
     }
 
-    let created_if_gone = creations(report, true);
-    let created_if_present = creations(report, false);
+    // Decided only when a rebuild needs them.
+    let created_if_gone = LazyCell::new(|| creations(report, true));
+    let created_if_present = LazyCell::new(|| creations(report, false));
     for rebuild in &report.rebuilds {
         let at = rebuild.drop_statement_index;
         for (object_index, schema_object) in report.schema_objects.iter().enumerate() {
