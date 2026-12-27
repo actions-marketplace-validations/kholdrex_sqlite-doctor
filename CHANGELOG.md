@@ -6,56 +6,91 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-### Added
+No changes to the Rust library or CLI since 0.3.0.
 
-- `sqlite-doctor-drizzle` (npm, in `contrib/drizzle`) checks pending Drizzle
-  migrations: it runs them with the project's drizzle-orm 0.45 better-sqlite3
-  migrator on a copy of the database, or with `--base <git revision>` on a
-  database migrated to the files at that revision, and reports each finding
-  at its migration file and line.
-- The Rails helper is a gem, `sqlite_doctor`, on RubyGems from 0.4.0
-  (gemspec at the repository root, code in `contrib/rails/lib`). `bin/rails sqlite_doctor:check` captures
-  the pending migrations, scans them with the `sqlite-doctor` binary (0.3.0
-  or newer), prints each finding with the migration it came from and exits
-  `1` with findings or `2` when the check is incomplete or fails.
-  `BASE=<git revision>` builds the database from the schema
-  file and migration files at that revision, so CI needs no migrated
-  database.
-- Rails captures mark which migration ran each statement with
+## Adapters
+
+The Rails gem `sqlite_doctor` and the npm package `sqlite-doctor-drizzle` live
+in `contrib/` and have their own version numbers. Both need the
+`sqlite-doctor` binary 0.3.0 or newer.
+
+### `sqlite_doctor` gem 0.4.3 - 2026-12-27
+
+#### Fixed
+
+- The capture records the statements SQLite ran for ActiveRecord, from the
+  `sqlite3` driver's trace, instead of the SQL ActiveRecord reported. When
+  one string held several statements, `execute` ran only the first, but the
+  capture showed all of them: a migration that tried to turn foreign keys
+  off with `execute "PRAGMA defer_foreign_keys = ON; PRAGMA foreign_keys = OFF;"`
+  and then rebuilt a table passed the check while it deleted child rows. SQL
+  sent through the migrating connection's driver outside ActiveRecord, other
+  than a recognised read-only PRAGMA, and a statement that left no trace, now
+  make the capture incomplete; SQL on a SQLite connection the migration opens
+  itself is still not seen.
+
+#### Changed
+
+- The trace holds statements with their bound values filled in, so a capture
+  kept with `OUTPUT` can hold more data than before. Run
+  `bundle update sqlite_doctor` to move a lockfile off 0.4.2.
+
+### `sqlite_doctor` gem 0.4.2 - 2026-11-28
+
+#### Fixed
+
+- Names the capture file next to each finding only when `OUTPUT` keeps it,
+  as `sqlite-doctor-drizzle` 0.1.1 does.
+
+### `sqlite-doctor-drizzle` 0.1.1 - 2026-11-28
+
+#### Fixed
+
+- Names the capture file next to each finding only when `--output` keeps
+  it; it used to name the temporary file the check had already removed.
+
+### `sqlite_doctor` gem 0.4.1 - 2026-11-28
+
+#### Fixed
+
+- Counts rows in the main schema, so a TEMP table a migration creates under
+  the same name no longer hides rows lost on the copy, and `BASE` finds the
+  schema and migration files when `GIT_LITERAL_PATHSPECS` or another
+  pathspec setting is in the environment.
+
+### `sqlite-doctor-drizzle` 0.1.0 - 2026-11-28
+
+#### Added
+
+- Checks pending Drizzle migrations: it runs them with the project's
+  drizzle-orm 0.45 better-sqlite3 migrator on a copy of the database, or with
+  `--base <git revision>` on a database migrated to the files at that
+  revision, and reports each finding at its migration file and line.
+
+### `sqlite_doctor` gem 0.4.0 - 2026-11-28
+
+#### Added
+
+- The Rails helper is available on RubyGems as `sqlite_doctor` (gemspec at
+  the repository root, code in `contrib/rails/lib`). `bin/rails sqlite_doctor:check` captures the pending
+  migrations, scans them with the `sqlite-doctor` binary, prints each finding
+  with the migration it came from and exits `1` with findings or `2` when the
+  check is incomplete or fails. `BASE=<git revision>` builds the database
+  from the schema file and migration files at that revision, so CI needs no
+  migrated database.
+- Captures mark which migration ran each statement with
   `-- sqlite-doctor:migration` directives, and are incomplete when migration
   SQL runs on another database.
-- `DATABASE=<name>` picks the database in an app that migrates several; without
-  it such an app gets exit code `2`.
+- `DATABASE=<name>` picks the database in an app that migrates several;
+  without it such an app gets exit code `2`.
 
-### Changed
+#### Changed
 
 - Migration announcements are not printed during a capture, because they
   show SQL that can hold data.
-- The Rails capture code moved from `contrib/rails/sqlite_doctor_capture.rb`
-  to `contrib/rails/lib/sqlite_doctor/capture.rb`, and its module from
+- The capture code moved from `contrib/rails/sqlite_doctor_capture.rb` to
+  `contrib/rails/lib/sqlite_doctor/capture.rb`, and its module from
   `SqliteDoctorCapture` to `SqliteDoctor::Capture`.
-
-### Fixed
-
-- The `sqlite_doctor` gem 0.4.3 records the statements SQLite ran for
-  ActiveRecord, from the `sqlite3` driver's trace, instead of the SQL
-  ActiveRecord reported. When one string held several statements, `execute`
-  ran only the first, but the capture showed all of them: a migration that
-  tried to turn foreign keys off with
-  `execute "PRAGMA defer_foreign_keys = ON; PRAGMA foreign_keys = OFF;"` and
-  then rebuilt a table passed the check while it deleted child rows. SQL sent
-  through the migrating connection's driver outside ActiveRecord, and a
-  statement that left no trace, now make the capture incomplete; SQL on a
-  SQLite connection the migration opens itself is still not seen.
-- The `sqlite_doctor` gem 0.4.2 names the capture file next to each finding
-  only when `OUTPUT` keeps it, as `sqlite-doctor-drizzle` 0.1.1 does.
-- `sqlite-doctor-drizzle` 0.1.1 names the capture file next to each finding
-  only when `--output` keeps it; it used to name the temporary file the check
-  had already removed.
-- The `sqlite_doctor` gem 0.4.1 counts rows in the main schema, so a TEMP
-  table a migration creates under the same name no longer hides rows lost on
-  the copy, and `BASE` finds the schema and migration files when
-  `GIT_LITERAL_PATHSPECS` or another pathspec setting is in the environment.
 
 ## [0.3.0] - 2026-11-28
 
