@@ -1,6 +1,8 @@
 # Captures the pending migrations, scans the capture with the sqlite-doctor
-# binary and prints its findings. Returns the binary's exit status: 0 nothing
-# found, 1 findings, 2 an incomplete check or an error.
+# binary and prints its findings. Returns 0 when nothing fails the check, 1
+# when something does and 2 for an incomplete check or an error. Without
+# `fail_on` every finding fails it; with it, the listed finding codes and,
+# for `rows`, rows lost on the copy.
 
 require "json"
 require "open3"
@@ -19,7 +21,8 @@ module SqliteDoctor::Check
   # base: a git revision. The database is then built from the schema file and
   # the migration files at that revision instead of the configured database.
   def run(config:, migrations_paths:, base: nil, schema_file: nil, schema_format: :ruby,
-          root: Dir.pwd, output: nil, binary: nil, io: $stdout, name: nil, env_name: nil)
+          root: Dir.pwd, output: nil, binary: nil, io: $stdout, name: nil, env_name: nil, fail_on: nil)
+    fail_on = parse_fail_on(fail_on)
     binary = find_binary(binary)
     SqliteDoctor::Capture.reject_in_memory_connection
     Dir.mktmpdir("sqlite-doctor-check") do |dir|
@@ -39,12 +42,30 @@ module SqliteDoctor::Check
       output ||= File.join(dir, "capture.sql")
       result = SqliteDoctor::Capture.capture(config: config, migrations_paths: migrations_paths, output: output,
                                              root: root, name: name, env_name: env_name, watch: watch)
-      report(binary, result, io, kept)
+      report(binary, result, io, kept, fail_on)
     end
   rescue StandardError, ScriptError => e
     known = e.is_a?(Error) || e.is_a?(SqliteDoctor::Capture::Refused)
     io.puts(known ? "sqlite-doctor: #{e.message}" : "sqlite-doctor: #{e.class}: #{e.message}")
     2
+  end
+
+  # A comma-separated list of finding codes and `rows`, as in
+  # "SQLD001,SQLD003,rows"; nil keeps the default.
+  def parse_fail_on(value)
+    return if value.nil?
+
+    items = value.split(",", -1).map(&:strip)
+    if items.empty? || items.any?(&:empty?)
+      raise Error, "FAIL_ON=#{value.inspect} lists nothing; give finding codes such as SQLD001, and rows"
+    end
+
+    items.map do |item|
+      next :rows if item.casecmp?("rows")
+      next item.upcase if item.match?(/\ASQLD\d{3}\z/i)
+
+      raise Error, "FAIL_ON lists #{item.inspect}; it takes finding codes such as SQLD001, and rows"
+    end
   end
 
   def find_binary(binary)
@@ -60,7 +81,7 @@ module SqliteDoctor::Check
 
   # `kept` is the capture the user asked to keep, if any; without one the
   # scanned file is removed when the check ends, so it is not named.
-  def report(binary, result, io, kept = nil)
+  def report(binary, result, io, kept = nil, fail_on = nil)
     stdout, stderr, status = Open3.capture3(binary, "--format", "json", result[:output])
     report = begin
       JSON.parse(stdout)
@@ -100,9 +121,16 @@ module SqliteDoctor::Check
     end
 
     status = status.exitstatus
-    return 2 if status.nil? || status > 1 || !report["complete"]
+    return 2 if status.nil? || status > 1 || !report["complete"] || result[:error] || result[:incomplete]&.any?
+    return status unless fail_on
 
-    status
+    failing = report["findings"].any? { |finding| fail_on.include?(finding["code"]) } ||
+              (fail_on.include?(:rows) && result[:shrunk_tables].any?)
+    if !failing && (report["findings"].any? || result[:shrunk_tables].any?)
+      io.puts
+      io.puts "FAIL_ON=#{fail_on.join(',')} does not include these, so the check passes."
+    end
+    failing ? 1 : 0
   end
 
   def location(location)

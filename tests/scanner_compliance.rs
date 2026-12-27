@@ -474,3 +474,70 @@ fn values_is_a_copy_only_when_it_reads_a_table() {
         assert!(rebuilds(not_a_copy).is_empty(), "{not_a_copy}");
     }
 }
+
+#[test]
+fn numeric_foreign_keys_values_are_read_as_sqlite_reads_them() {
+    // What `PRAGMA foreign_keys` reports after each assignment in sqlite3 3.41.2.
+    let values = [
+        ("0.0", false),
+        ("0.5", false),
+        ("1.0", true),
+        ("256", false),
+        ("257", true),
+        ("0x0", false),
+        ("0x1", true),
+        ("0e5", false),
+        ("1e0", true),
+        ("'0.0'", false),
+        ("'1.9'", true),
+        ("'1x'", true),
+        ("-1", false),
+        ("-0", false),
+        ("+0", false),
+        ("+1", true),
+        ("00", false),
+        ("2", true),
+        ("4294967296", false),
+        ("99999999999", false),
+        ("0.", false),
+        ("1.", true),
+        (".5", false),
+        ("0e-1", false),
+        ("1e-1", true),
+        ("1.0e+0", true),
+        ("0.e1", false),
+        ("1.5E-3", true),
+        ("-0.5", false),
+        ("+1.0", true),
+        ("-0e1", false),
+        ("0x10", true),
+        ("0x100", false),
+        ("0X1", true),
+        ("'+0'", false),
+        ("'+1'", false),
+        ("'-1'", false),
+        ("' 1'", false),
+        ("'1.5'", true),
+        ("'abc'", false),
+        ("'on'", true),
+    ];
+    for (value, enabled) in values {
+        let outside = format!(
+            "PRAGMA foreign_keys={value};\nCREATE TABLE __new_t(id);\nINSERT INTO __new_t SELECT id FROM t;\nDROP TABLE t;\nALTER TABLE __new_t RENAME TO t;\n"
+        );
+        assert_eq!(
+            scan_sql(&outside).rebuilds()[0].foreign_keys_enabled_at_drop,
+            Some(enabled),
+            "{value}"
+        );
+
+        let inside = format!("BEGIN;\nPRAGMA foreign_keys={value};\nCOMMIT;\n");
+        let report = scan_sql(&inside);
+        let requested: Vec<_> = report
+            .foreign_keys_pragmas_in_transactions()
+            .iter()
+            .map(|pragma| pragma.requested_enabled)
+            .collect();
+        assert_eq!(requested, vec![enabled], "{value}");
+    }
+}

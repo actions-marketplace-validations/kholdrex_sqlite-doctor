@@ -29,13 +29,14 @@
 //! [`HazardId::code`], not by casting it to an integer. Hazard codes stay
 //! fixed; the `detail` and `remediation` texts may be reworded.
 
+use std::cell::LazyCell;
 use std::fmt;
 
 #[doc(hidden)]
 pub mod directives;
 mod scanner;
 
-use scanner::TableChangeKind;
+use scanner::{ColumnChangeKind, TableChangeKind};
 
 pub use scanner::{
     DeleteAction, DeleteActionReference, DroppedSchemaObject, ForeignKeysPragmaInTransaction,
@@ -176,9 +177,12 @@ pub fn diagnose(report: &ScanReport) -> Vec<Finding> {
         }
     }
 
+    // Decided only when a rebuild needs them.
+    let created_if_gone = LazyCell::new(|| creations(report, true));
+    let created_if_present = LazyCell::new(|| creations(report, false));
     for rebuild in &report.rebuilds {
         let at = rebuild.drop_statement_index;
-        for schema_object in &report.schema_objects {
+        for (object_index, schema_object) in report.schema_objects.iter().enumerate() {
             let tables = tables_at(report, schema_object, at).names;
             if !exists_at(report, schema_object, at, false)
                 || !in_schema_of(rebuild, &schema_object.table_schema)
@@ -193,39 +197,43 @@ pub fn diagnose(report: &ScanReport) -> Vec<Finding> {
             };
 
             // Skipped only when the earlier object is certainly still there.
-            if !created(report, schema_object, true) {
+            if !created_if_gone[object_index] {
                 continue;
             }
 
-            let restored = report.schema_objects.iter().any(|candidate| {
-                let restored_before_rename = rebuild.kind == RebuildKind::Rename
-                    && candidate.statement_index > at
-                    && candidate.statement_index < rebuild.replacement_statement_index
-                    && name_parts_match(&candidate.table_parts, &rebuild.temporary_table_parts);
-                // Only while the replacement table exists: a later rebuild
-                // of the same table starts from a table without the object.
-                let restored_after_rename = candidate.statement_index
-                    > rebuild.replacement_statement_index
-                    && replacement_names_at(report, rebuild, candidate.statement_index)
-                        .iter()
-                        .any(|table| {
-                            name_parts_match(
-                                effective_table_parts(candidate, &report.rebuilds),
-                                table,
-                            )
-                        })
-                    && !dropped_between(report, rebuild, candidate.statement_index);
-                // A rollback that takes the restoration with it leaves the
-                // object missing, unless it also undoes the drop.
-                let kept = candidate
-                    .undone_at
-                    .is_none_or(|undone| drop_undone_at(report, rebuild) == Some(undone));
-                same_object(candidate)
-                    && kept
-                    && !candidate.table_shadowed
-                    && (restored_before_rename || restored_after_rename)
-                    && created(report, candidate, false)
-            });
+            let restored = report
+                .schema_objects
+                .iter()
+                .enumerate()
+                .any(|(index, candidate)| {
+                    let restored_before_rename = rebuild.kind == RebuildKind::Rename
+                        && candidate.statement_index > at
+                        && candidate.statement_index < rebuild.replacement_statement_index
+                        && name_parts_match(&candidate.table_parts, &rebuild.temporary_table_parts);
+                    // Only while the replacement table exists: a later rebuild
+                    // of the same table starts from a table without the object.
+                    let restored_after_rename = candidate.statement_index
+                        > rebuild.replacement_statement_index
+                        && replacement_names_at(report, rebuild, candidate.statement_index)
+                            .iter()
+                            .any(|table| {
+                                name_parts_match(
+                                    effective_table_parts(candidate, &report.rebuilds),
+                                    table,
+                                )
+                            })
+                        && !dropped_between(report, rebuild, candidate.statement_index);
+                    // A rollback that takes the restoration with it leaves the
+                    // object missing, unless it also undoes the drop.
+                    let kept = candidate
+                        .undone_at
+                        .is_none_or(|undone| drop_undone_at(report, rebuild) == Some(undone));
+                    same_object(candidate)
+                        && kept
+                        && !candidate.table_shadowed
+                        && (restored_before_rename || restored_after_rename)
+                        && created_if_present[index]
+                });
             if restored {
                 continue;
             }
@@ -321,6 +329,8 @@ fn reference_at(
     // name, a drop cannot be matched to the dependent, so the reference
     // stays.
     let mut dependent_known = true;
+    // The first such rename: a column drop after it may be on another table.
+    let mut unknown_since = None;
     let mut referenced = vec![reference.referenced_table_parts.clone()];
 
     for change in &report.table_changes {
@@ -360,6 +370,7 @@ fn reference_at(
                 if table == dependent {
                     if unsure {
                         dependent_known = false;
+                        unknown_since.get_or_insert(change.statement_index);
                     } else if changed_schema == schema {
                         names.push((change.statement_index, name.clone()));
                     }
@@ -368,18 +379,42 @@ fn reference_at(
         }
     }
 
-    let column_dropped = report.column_changes.iter().any(|change| {
-        let dependent = names
+    // A DROP COLUMN of the referencing column, under the name it was declared
+    // with, on the dependent, removes the reference. Not one a rollback undid,
+    // one that may have hit a temp or attached table of that name or that
+    // follows a table rename that may have hit another table, or one after a
+    // RENAME COLUMN took the reference to another name.
+    let name_at = |statement: usize| {
+        names
             .iter()
             .rev()
-            .find(|(since, _)| *since < change.statement_index)
-            .map(|(_, name)| name);
-        change.to.is_none()
-            && Some(&change.from) == reference.column.as_ref()
-            && change.statement_index > reference.statement_index
-            && change.statement_index < at
-            && change.table_parts.last() == dependent
+            .find(|(since, _)| *since < statement)
+            .map(|(_, name)| name)
+    };
+    let on_dependent = |change: &scanner::ColumnChange| {
+        change.table_parts.last() == name_at(change.statement_index)
             && (change.table_parts.len() == 1 || change.table_parts[0] == *schema)
+    };
+    let column_dropped = report.column_changes.iter().any(|change| {
+        change.kind == ColumnChangeKind::Dropped
+            && Some(&change.column) == reference.column.as_ref()
+            && change.statement_index > reference.statement_index
+            && holds_at(change.statement_index, change.undone_at, at)
+            && !change.uncertain
+            && unknown_since.is_none_or(|since| change.statement_index < since)
+            && on_dependent(change)
+            && !report.column_changes.iter().any(|rename| {
+                matches!(&rename.kind, ColumnChangeKind::RenamedTo(to) if *to != rename.column)
+                    && rename.column == change.column
+                    && rename.statement_index > reference.statement_index
+                    && holds_at(
+                        rename.statement_index,
+                        rename.undone_at,
+                        change.statement_index,
+                    )
+                    && (rename.uncertain || rename.table.0 == *schema)
+                    && on_dependent(rename)
+            })
     });
     if column_dropped {
         return None;
@@ -405,19 +440,28 @@ fn drop_undone_at(report: &ScanReport, rebuild: &RebuildSequence) -> Option<usiz
         .and_then(|change| change.undone_at)
 }
 
-/// Whether the declaration created the object. IF NOT EXISTS does nothing
-/// while an object of that name exists, and SQLite keeps the first definition.
-/// Where the scanner cannot tell whether the earlier object is still there,
-/// `assume_gone` decides.
-fn created(report: &ScanReport, schema_object: &SchemaObject, assume_gone: bool) -> bool {
-    !schema_object.if_not_exists
-        || !report.schema_objects.iter().any(|earlier| {
-            earlier.kind == schema_object.kind
-                && earlier.identity == schema_object.identity
-                && earlier.statement_index < schema_object.statement_index
-                && created(report, earlier, assume_gone)
-                && exists_at(report, earlier, schema_object.statement_index, assume_gone)
-        })
+/// Whether each declaration in `report.schema_objects` created its object.
+/// IF NOT EXISTS does nothing while an object of that name exists, and SQLite
+/// keeps the first definition. Where the scanner cannot tell whether the
+/// earlier object is still there, `assume_gone` decides. Declarations are
+/// decided in statement order, so each earlier one is decided once.
+fn creations(report: &ScanReport, assume_gone: bool) -> Vec<bool> {
+    let objects = &report.schema_objects;
+    let mut order: Vec<usize> = (0..objects.len()).collect();
+    order.sort_by_key(|&index| objects[index].statement_index);
+    let mut created = vec![false; objects.len()];
+    for &index in &order {
+        let schema_object = &objects[index];
+        created[index] = !schema_object.if_not_exists
+            || !objects.iter().enumerate().any(|(earlier_index, earlier)| {
+                earlier.kind == schema_object.kind
+                    && earlier.identity == schema_object.identity
+                    && earlier.statement_index < schema_object.statement_index
+                    && created[earlier_index]
+                    && exists_at(report, earlier, schema_object.statement_index, assume_gone)
+            });
+    }
+    created
 }
 
 /// Whether an index or trigger is there when statement `at` runs: created and
@@ -488,9 +532,15 @@ fn exists_at(
 /// a `RENAME COLUMN` gave them: on the replacement before a rename swap, or on
 /// the recreated table before the rows are copied back. In a rename-away
 /// rebuild every such rename under the original name counts, since the
-/// rebuild does not record where the replacement was created.
+/// rebuild does not record where the replacement was created. A column that
+/// `ADD COLUMN` gave the replacement after its CREATE counts too, unless a
+/// later `DROP COLUMN` took it away again under its name then.
 fn replacement_columns(report: &ScanReport, rebuild: &RebuildSequence) -> Option<Vec<String>> {
     let mut columns = rebuild.replacement_columns.clone()?;
+    let replacement = match rebuild.kind {
+        RebuildKind::Rename => &rebuild.temporary_table_parts,
+        RebuildKind::Recreate | RebuildKind::RenameAway => &rebuild.original_table_parts,
+    };
     for change in &report.column_changes {
         let on_replacement = match rebuild.kind {
             RebuildKind::Rename => {
@@ -505,11 +555,64 @@ fn replacement_columns(report: &ScanReport, rebuild: &RebuildSequence) -> Option
                 name_parts_match(&change.table_parts, &rebuild.original_table_parts)
             }
         };
-        if let Some(to) = &change.to
+        if let ColumnChangeKind::RenamedTo(to) = &change.kind
             && on_replacement
-            && columns.contains(&change.from)
+            && columns.contains(&change.column)
         {
             columns.push(to.clone());
+        }
+    }
+    let (after, before) = rebuild.replacement_changes;
+    let in_window = |change: &scanner::ColumnChange| {
+        change.statement_index > after
+            && change.statement_index < before
+            && holds_at(change.statement_index, change.undone_at, before)
+            && name_parts_match(&change.table_parts, replacement)
+    };
+    for added in report
+        .column_changes
+        .iter()
+        .filter(|change| change.kind == ColumnChangeKind::Added && in_window(change))
+    {
+        // An addition that may have reached the replacement leaves its
+        // columns unknown.
+        let schema = rebuild
+            .replacement_schema
+            .as_ref()
+            .filter(|_| !added.uncertain)?;
+        if added.table.0 != *schema {
+            continue;
+        }
+        // Gone again if the table it reached was dropped before the
+        // replacement was put in place.
+        let table_dropped = report.table_changes.iter().any(|change| {
+            change.kind == TableChangeKind::Dropped
+                && change.statement_index > added.statement_index
+                && holds_at(change.statement_index, change.undone_at, before)
+                && change.table == added.table
+        });
+        if table_dropped {
+            continue;
+        }
+        let mut name = added.column.clone();
+        let mut dropped = false;
+        for change in report.column_changes.iter().filter(|change| {
+            change.statement_index > added.statement_index
+                && in_window(change)
+                && !change.uncertain
+                && change.table == added.table
+        }) {
+            if change.column != name {
+                continue;
+            }
+            match &change.kind {
+                ColumnChangeKind::RenamedTo(to) => name = to.clone(),
+                ColumnChangeKind::Dropped => dropped = true,
+                ColumnChangeKind::Added => {}
+            }
+        }
+        if !dropped {
+            columns.push(name);
         }
     }
     Some(columns)
@@ -526,10 +629,10 @@ fn column_names(
 ) -> Vec<String> {
     let mut names = vec![column.to_string()];
     for change in &report.column_changes {
-        if let Some(to) = &change.to
+        if let ColumnChangeKind::RenamedTo(to) = &change.kind
             && change.statement_index > schema_object.statement_index
             && change.statement_index < at
-            && names.contains(&change.from)
+            && names.contains(&change.column)
             && tables_at(report, schema_object, change.statement_index)
                 .names
                 .iter()

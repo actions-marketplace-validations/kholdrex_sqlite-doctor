@@ -60,6 +60,11 @@ pub struct RebuildSequence {
     /// Columns of the table that takes the original name, when its CREATE
     /// TABLE lists them.
     pub(crate) replacement_columns: Option<Vec<String>>,
+    /// The statements between which column changes on that table shape the
+    /// replacement: from its CREATE to the step that puts it in place.
+    pub(crate) replacement_changes: (usize, usize),
+    /// Schema of that table, when its CREATE or the drop tells.
+    pub(crate) replacement_schema: Option<String>,
 }
 
 impl RebuildSequence {
@@ -249,13 +254,28 @@ impl ScanReport {
     }
 }
 
-/// An `ALTER TABLE ... RENAME COLUMN`, or with `to` empty a `DROP COLUMN`.
+/// An `ALTER TABLE ... RENAME COLUMN`, `DROP COLUMN` or `ADD COLUMN`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ColumnChange {
     pub(crate) statement_index: usize,
     pub(crate) table_parts: Vec<String>,
-    pub(crate) from: String,
-    pub(crate) to: Option<String>,
+    /// Schema and table the statement changes, as far as the scanner can
+    /// resolve them.
+    pub(crate) table: (String, String),
+    /// The name has no schema and a temp table has used it, or a database
+    /// is attached, so the change may have hit another table than the one
+    /// `table` names.
+    pub(crate) uncertain: bool,
+    pub(crate) column: String,
+    pub(crate) kind: ColumnChangeKind,
+    pub(crate) undone_at: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ColumnChangeKind {
+    RenamedTo(String),
+    Dropped,
+    Added,
 }
 
 /// Recognizes copy/drop/rename, copy-out/drop/recreate/copy-back and
@@ -317,13 +337,19 @@ pub fn scan_sql(sql: &str) -> ScanReport {
                 undone_at: None,
             });
             journal.record(Undoable::TableChange(report.table_changes.len() - 1));
-        } else if let Some((table, from, to)) = changed_column(statement) {
+        } else if let Some((table, column, kind)) = changed_column(statement) {
+            let uncertain =
+                table.parts.len() == 1 && (unreadable_temp || attached || temps.shadowed(&table));
             report.column_changes.push(ColumnChange {
                 statement_index,
+                table: owned(temps.resolve(&table)),
+                uncertain,
                 table_parts: table.parts,
-                from,
-                to,
+                column,
+                kind,
+                undone_at: None,
             });
+            journal.record(Undoable::ColumnChange(report.column_changes.len() - 1));
         } else if let Some(command) = TransactionCommand::parse(statement) {
             journal.apply(command, statement_index, &mut report);
         }
@@ -1010,6 +1036,7 @@ fn after_transaction_name(tokens: &[Token], at: usize) -> usize {
 #[derive(Debug, Clone, Copy)]
 enum Undoable {
     TableChange(usize),
+    ColumnChange(usize),
     ObjectCreation(usize),
     ObjectDrop(usize),
     Reference(usize),
@@ -1109,6 +1136,14 @@ impl TransactionJournal {
                         table.kind == TableChangeKind::Dropped,
                     )
                 }
+                Undoable::ColumnChange(position) => {
+                    let change = &mut report.column_changes[position];
+                    (
+                        change.statement_index,
+                        &mut change.undone_at,
+                        change.kind == ColumnChangeKind::Dropped,
+                    )
+                }
                 Undoable::ObjectCreation(position) => {
                     let object = &mut report.schema_objects[position];
                     (object.statement_index, &mut object.undone_at, false)
@@ -1174,23 +1209,114 @@ fn pragma_assignment(statement: &Statement, pragma: &str) -> Option<Option<bool>
     let negative = symbol_is(tokens, value_at, '-');
     let signed = negative || symbol_is(tokens, value_at, '+');
     value_at += usize::from(signed);
-    let end = value_at + 1 + usize::from(parenthesized);
-    if tokens.len() != end || (parenthesized && !symbol_is(tokens, value_at + 1, ')')) {
+    if parenthesized && !symbol_is(tokens, tokens.len() - 1, ')') {
         return Some(None);
     }
-    // The value may be bare or quoted: `ON`, `'ON'` and `"ON"` are the same.
-    let Some(value) = tokens.get(value_at).and_then(identifier) else {
+    let value_end = tokens.len() - usize::from(parenthesized);
+    let Some(value) = tokens.get(value_at..value_end) else {
         return Some(None);
     };
-    Some(match value.as_str() {
-        "off" | "false" | "no" if !signed => Some(false),
-        "on" | "true" | "yes" if !signed => Some(true),
-        // SQLite reads a negative number as off.
-        number => number
-            .parse::<i64>()
-            .ok()
-            .map(|value| value != 0 && !negative),
+    let named = |text: &str| match text {
+        "off" | "false" | "no" => Some(false),
+        "on" | "true" | "yes" => Some(true),
+        _ => None,
+    };
+    // SQLite reads the value as text: one that starts with a digit is a
+    // number, a name it knows is that setting, and anything else is off.
+    if let [token] = value
+        && let TokenKind::StringLiteral(text) | TokenKind::QuotedIdentifier(text) = &token.kind
+    {
+        if signed {
+            return Some(None);
+        }
+        let text = text.to_ascii_lowercase();
+        return Some(Some(named(&text).unwrap_or_else(|| {
+            text.starts_with(|ch: char| ch.is_ascii_digit()) && pragma_number_is_on(&text)
+        })));
+    }
+    // A bare number can be several tokens, as in `1.5e-3`.
+    let text: Option<String> = value
+        .iter()
+        .map(|token| match &token.kind {
+            TokenKind::Word(word) => Some(word.to_ascii_lowercase()),
+            TokenKind::Symbol(symbol @ ('.' | '+' | '-')) => Some(symbol.to_string()),
+            _ => None,
+        })
+        .collect();
+    let Some(text) = text else {
+        return Some(None);
+    };
+    if is_numeric_literal(&text) {
+        // A negative number, or one that starts with its point, is off.
+        return Some(Some(
+            !negative && !text.starts_with('.') && pragma_number_is_on(&text),
+        ));
+    }
+    Some(if signed || value.len() != 1 {
+        None
+    } else {
+        named(&text)
     })
+}
+
+/// Whether `text` is an SQLite numeric literal: `12`, `1.5`, `.5`, `1.`,
+/// each with an optional exponent, or a hexadecimal `0x1f`.
+fn is_numeric_literal(text: &str) -> bool {
+    if let Some(hex) = text.strip_prefix("0x") {
+        return !hex.is_empty() && hex.chars().all(|ch| ch.is_ascii_hexdigit());
+    }
+    let (mantissa, exponent) = match text.split_once('e') {
+        Some((mantissa, exponent)) => (mantissa, Some(exponent)),
+        None => (text, None),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = |part: &str| part.chars().all(|ch| ch.is_ascii_digit());
+    let mantissa_ok =
+        digits(whole) && digits(fraction) && !(whole.is_empty() && fraction.is_empty());
+    let exponent_ok = exponent.is_none_or(|exponent| {
+        let exponent = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
+        !exponent.is_empty() && digits(exponent)
+    });
+    mantissa_ok && exponent_ok
+}
+
+/// How SQLite reads a boolean pragma value that starts with a digit: the
+/// integer `sqlite3Atoi` makes of it, which is 0 when it does not fit in 32
+/// bits, cut to its low byte. So `0.5` and `256` are off, `257` and `0x1` on.
+fn pragma_number_is_on(value: &str) -> bool {
+    let number = match value
+        .strip_prefix("0x")
+        .filter(|hex| hex.starts_with(|ch: char| ch.is_ascii_hexdigit()))
+    {
+        Some(hex) => {
+            let digits: String = hex
+                .trim_start_matches('0')
+                .chars()
+                .take_while(char::is_ascii_hexdigit)
+                .collect();
+            u32::from_str_radix(&digits, 16)
+                .ok()
+                .filter(|&number| digits.len() <= 8 && number < 0x8000_0000)
+                .map_or(0, i64::from)
+        }
+        None => {
+            let digits: String = value
+                .trim_start_matches('0')
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            if digits.is_empty() {
+                0
+            } else {
+                digits
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|&number| digits.len() <= 10 && number <= i64::from(i32::MAX))
+                    .unwrap_or(0)
+            }
+        }
+    };
+    number % 256 != 0
 }
 
 /// Temporary tables and views that exist at a point in the input, so an
@@ -1814,25 +1940,33 @@ fn renamed_table(statement: &Statement) -> Option<(Name, Name)> {
 
 /// The table and column of `ALTER TABLE ... RENAME [COLUMN] a TO b` (with the
 /// new name) or `ALTER TABLE ... DROP [COLUMN] a` (without one).
-fn changed_column(statement: &Statement) -> Option<(Name, String, Option<String>)> {
+fn changed_column(statement: &Statement) -> Option<(Name, String, ColumnChangeKind)> {
     let tokens = &statement.tokens;
     if !token_is(tokens, 0, "ALTER") || !token_is(tokens, 1, "TABLE") {
         return None;
     }
     let (table, mut index) = parse_name(tokens, 2)?;
     let dropped = token_is(tokens, index, "DROP");
-    if !dropped && (!token_is(tokens, index, "RENAME") || token_is(tokens, index + 1, "TO")) {
+    let added = token_is(tokens, index, "ADD");
+    if !dropped
+        && !added
+        && (!token_is(tokens, index, "RENAME") || token_is(tokens, index + 1, "TO"))
+    {
         return None;
     }
     index += 1 + usize::from(token_is(tokens, index + 1, "COLUMN"));
-    let from = identifier(tokens.get(index)?)?;
+    let column = identifier(tokens.get(index)?)?;
     if dropped {
-        return Some((table, from, None));
+        return Some((table, column, ColumnChangeKind::Dropped));
+    }
+    if added {
+        return Some((table, column, ColumnChangeKind::Added));
     }
     if !token_is(tokens, index + 1, "TO") {
         return None;
     }
-    Some((table, from, Some(identifier(tokens.get(index + 2)?)?)))
+    let to = identifier(tokens.get(index + 2)?)?;
+    Some((table, column, ColumnChangeKind::RenamedTo(to)))
 }
 
 /// Records a rebuild that a rename or a copy-back finished. If its drop had
@@ -1959,6 +2093,8 @@ impl RebuildCandidate {
             replacement_columns: renamed_before(self.create_statement_index)
                 .then(|| self.columns.clone())
                 .flatten(),
+            replacement_changes: (self.create_statement_index, drop.statement_index),
+            replacement_schema: Some(self.schema.clone()),
         })
     }
 
@@ -2078,6 +2214,14 @@ impl RebuildCandidate {
             original_table_parts: source.table.parts.clone(),
             original_schema: drop.table.as_ref().map(|(schema, _)| schema.clone()),
             replacement_columns,
+            replacement_changes: match kind {
+                RebuildKind::Recreate => (replacement_statement_index, completed.1),
+                _ => (self.create_statement_index, completed.1),
+            },
+            replacement_schema: match kind {
+                RebuildKind::Recreate => drop.table.as_ref().map(|(schema, _)| schema.clone()),
+                _ => Some(self.schema.clone()),
+            },
         }
     }
 }

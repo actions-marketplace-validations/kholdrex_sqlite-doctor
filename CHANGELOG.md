@@ -6,13 +6,59 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-No changes to the Rust library or CLI since 0.3.0.
+### Added
+
+- `sqlite-doctor --version` (or `-V`) prints the version.
+
+### Fixed
+
+- Input that declares an index or trigger with `IF NOT EXISTS` many times
+  under one name, dropping it in between, no longer takes exponential time:
+  50 such pairs took longer than any CI timeout and now take milliseconds.
+  The findings are unchanged.
+- A command-line argument that is not valid UTF-8 is a usage error (exit
+  code `2`) instead of a crash.
+- Rebuilds that lose rows are reported when a `DROP COLUMN` of the
+  referencing column was rolled back, when the referencing column was
+  renamed before a column with its old name was dropped, when the child
+  table was renamed after its referencing column, and when the dropped
+  column may have belonged to a temp or attached table of the dependent's
+  name.
+- An index lost in a rebuild is reported when an `ALTER TABLE ... ADD
+  COLUMN` gives the replacement the indexed column before the rebuild
+  completes.
+- `PRAGMA foreign_keys` values are read as SQLite reads them: numbers with
+  a decimal point or an exponent, hexadecimal numbers, numbers above 255,
+  and quoted values such as `'0.0'` or `'+1'`. `PRAGMA foreign_keys = 0.0`
+  before a rebuild no longer reports a cascade SQLite does not run, and
+  inside a transaction it is reported as ignored.
 
 ## Adapters
 
 The Rails gem `sqlite_doctor` and the npm package `sqlite-doctor-drizzle` live
 in `contrib/` and have their own version numbers. Both need the
 `sqlite-doctor` binary 0.3.0 or newer.
+
+### `sqlite_doctor` gem 0.5.0 and `sqlite-doctor-drizzle` 0.2.0 - unreleased
+
+#### Added
+
+- `FAIL_ON` for `bin/rails sqlite_doctor:check` and `--fail-on` for
+  `sqlite-doctor-drizzle` choose what fails the check: finding codes, and
+  `rows` for a table that has fewer rows after migrating, as in
+  `SQLD001,SQLD003,rows`. That list lets a rebuild whose only finding is
+  `SQLD002`, which the rebuilds Rails and Drizzle generate inside a
+  transaction get, pass, and fails a migration that deleted rows even when
+  no finding explains why. Tables dropped or renamed, and rows replaced one
+  for one, do not count as lost rows. Without the list every finding fails
+  the check and lost rows do not, as before.
+
+#### Fixed
+
+- `sqlite-doctor-drizzle --base` makes the check incomplete (exit code `2`)
+  when a migration file added since the base revision is skipped by the
+  migrator because its journal `when` is not later than the newest one it
+  has run. Such a file used to pass the check without being run.
 
 ### `sqlite_doctor` gem 0.4.3 - 2026-12-27
 
