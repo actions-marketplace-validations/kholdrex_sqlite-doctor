@@ -315,7 +315,9 @@ builds.
   it, and follows both tables through `ALTER TABLE ... RENAME TO`. Rebuilding the child without the foreign key
   clears it the same way. A child created in a transaction that rolls back does not count; a drop that a
   `ROLLBACK` undoes before the parent rebuild does not clear it. When it can't tell whether a drop removed the
-  child (a temp table used that name earlier, a rollback names no open savepoint), it keeps warning.
+  child (a temp table used that name earlier, a rollback names no open savepoint), it keeps warning. After the referencing
+  column is renamed, a later `DROP COLUMN` does not clear the reference, even if another rename gave the column
+  its old name back.
 - It recognises three rebuild shapes: create, copy, drop, rename (Drizzle, SQLite's documented procedure); copy
   out, drop, create again, copy back (Rails); and rename the table away, create it again under the old name, copy,
   drop the renamed table. The third is the order that SQLite's
@@ -336,10 +338,10 @@ builds.
   no columns, so an index is reported even when the query leaves its column out. Views are not checked
   because `DROP TABLE` does not drop them.
 - Known gaps, where a rebuild that loses rows is not reported: an `INSERT INTO new AS alias ...` copy or a
-  copy `FROM (old)` in parentheses; a temp table that takes the name of a main-schema replacement or original
-  during the rebuild; a trigger body that uses `end` as a column name; a referencing column that a rolled-back
-  `DROP COLUMN` or a later rename leaves in place; a rename while `legacy_alter_table` is on but never set
-  in the input, which is assumed off; either table renamed to an intermediate name during the rebuild; and an
+  copy `FROM (old)` in parentheses; a second `CREATE TABLE` of the replacement that a savepoint rollback undoes,
+  which hides the real replacement; a temp table that takes the name of a main-schema replacement or original
+  during the rebuild; a trigger body that uses `end` as a column name; a
+  rename while `legacy_alter_table` is on but never set in the input, which is assumed off; either table renamed to an intermediate name during the rebuild; and an
   unqualified `ALTER TABLE ... ADD COLUMN` after `ATTACH` or after a rolled-back `CREATE TEMP TABLE` of that
   name, which may be read as the wrong table. A `CREATE TABLE IF NOT EXISTS` for a table that already exists is
   still read as declaring its references, which can report a rebuild that loses nothing.

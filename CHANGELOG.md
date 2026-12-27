@@ -18,6 +18,20 @@ All notable changes to this project are documented here. The format follows
   The findings are unchanged.
 - A command-line argument that is not valid UTF-8 is a usage error (exit
   code `2`) instead of a crash.
+- Rebuilds that lose rows are reported when a `DROP COLUMN` of the
+  referencing column was rolled back, when the referencing column was
+  renamed before a column with its old name was dropped, when the child
+  table was renamed after its referencing column, and when the dropped
+  column may have belonged to a temp or attached table of the dependent's
+  name.
+- An index lost in a rebuild is reported when an `ALTER TABLE ... ADD
+  COLUMN` gives the replacement the indexed column before the rebuild
+  completes.
+- `PRAGMA foreign_keys` values are read as SQLite reads them: numbers with
+  a decimal point or an exponent, hexadecimal numbers, numbers above 255,
+  and quoted values such as `'0.0'` or `'+1'`. `PRAGMA foreign_keys = 0.0`
+  before a rebuild no longer reports a cascade SQLite does not run, and
+  inside a transaction it is reported as ignored.
 
 ## Adapters
 

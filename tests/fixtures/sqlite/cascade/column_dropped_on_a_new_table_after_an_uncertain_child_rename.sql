@@ -1,0 +1,16 @@
+-- sqlite3 prints: before=1 after=0
+PRAGMA foreign_keys=ON;
+CREATE TABLE p(id INTEGER PRIMARY KEY);
+CREATE TABLE c(pid REFERENCES p(id) ON DELETE CASCADE, x);
+INSERT INTO p VALUES(1);
+INSERT INTO c VALUES(1,2);
+ATTACH ':memory:' AS aux;
+ALTER TABLE c RENAME TO d;
+CREATE TABLE c(pid,x);
+ALTER TABLE main.c DROP COLUMN pid;
+CREATE TABLE n(id INTEGER PRIMARY KEY);
+INSERT INTO n SELECT * FROM p;
+SELECT 'before=' || count(*) FROM d;
+DROP TABLE p;
+ALTER TABLE n RENAME TO p;
+SELECT 'after=' || count(*) FROM d;

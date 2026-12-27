@@ -162,3 +162,27 @@ fn ambiguous_transactions_and_temp_shadows_keep_the_reference() {
         assert_eq!(cascade_findings(&sql), 1, "{}", path.display());
     }
 }
+
+#[test]
+fn many_column_changes_on_an_unrelated_table_are_checked_quickly() {
+    let mut sql = String::from(
+        "CREATE TABLE p(id);\nCREATE TABLE q(id INTEGER PRIMARY KEY);\nCREATE TABLE t(x);\n",
+    );
+    for child in 0..100 {
+        sql.push_str(&format!(
+            "CREATE TABLE c{child}(qid REFERENCES q(id) ON DELETE CASCADE);\n"
+        ));
+    }
+    for _ in 0..4000 {
+        sql.push_str("ALTER TABLE t ADD y;\nALTER TABLE t DROP y;\n");
+    }
+    sql.push_str("CREATE TABLE n AS SELECT * FROM p;\nDROP TABLE p;\nALTER TABLE n RENAME TO p;\n");
+
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || sender.send(sqlite_doctor::check_sql(&sql)));
+    let findings = receiver
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("4,000 column changes should be checked within 10 seconds");
+
+    assert!(findings.is_empty(), "{findings:?}");
+}
