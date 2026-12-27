@@ -128,13 +128,13 @@ function refuseOutsideWrites(migrations, relative) {
   }
 }
 
-// The migrations the 0.45 migrator runs: every journal entry newer than the
-// newest one recorded in the ledger.
-function pendingMigrations(db, migrations, table) {
+// The newest `when` recorded in the ledger, or null for an empty or missing
+// ledger. The 0.45 migrator runs every journal entry newer than it.
+function ledgerCutoff(db, table) {
   const exists = db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = ? COLLATE NOCASE").get(table);
-  if (!exists) return migrations;
+  if (!exists) return null;
   const last = db.prepare(`SELECT created_at FROM main.${quoteIdentifier(table)} ORDER BY created_at DESC LIMIT 1`).raw().get();
-  return last ? migrations.filter((migration) => Number(last[0]) < migration.when) : migrations;
+  return last ? Number(last[0]) : null;
 }
 
 function rowCounts(db) {
@@ -200,7 +200,8 @@ export function capture({ runner, database, folder, source = folder, table = "__
       .pluck()
       .all();
     const fkState = db.pragma("foreign_keys", { simple: true });
-    const pending = pendingMigrations(db, migrations, table);
+    const cutoff = ledgerCutoff(db, table);
+    const pending = cutoff === null ? migrations : migrations.filter((migration) => cutoff < migration.when);
     const relative = (file) => path.relative(root, file) || file;
     refuseOutsideWrites(pending, relative);
     const before = rowCounts(db);
@@ -229,6 +230,7 @@ export function capture({ runner, database, folder, source = folder, table = "__
       foreignKeys: fkState ? "ON" : "OFF",
       statements,
       pending: error ? null : pending.map((migration) => relative(migration.file)),
+      cutoff,
       shrunk,
       error,
       incomplete,
@@ -449,9 +451,25 @@ export function findBinary(binary = process.env.SQLITE_DOCTOR) {
   return found;
 }
 
+// A comma-separated list of finding codes and `rows`, as in
+// "SQLD001,SQLD003,rows"; undefined keeps the default, where every finding
+// fails the check and lost rows do not.
+export function parseFailOn(value) {
+  if (value === undefined) return undefined;
+  const items = value.split(",").map((item) => item.trim());
+  if (items.some((item) => !item)) {
+    throw new CheckError(`--fail-on ${JSON.stringify(value)} lists nothing; give finding codes such as SQLD001, and rows`);
+  }
+  return items.map((item) => {
+    if (item.toLowerCase() === "rows") return "rows";
+    if (/^SQLD\d{3}$/i.test(item)) return item.toUpperCase();
+    throw new CheckError(`--fail-on lists ${JSON.stringify(item)}; it takes finding codes such as SQLD001, and rows`);
+  });
+}
+
 // `shown` is the capture the user keeps, if any; the scanned file is
 // removed when the check ends, so it is not named.
-export function report(binary, result, output, print, shown = null) {
+export function report(binary, result, output, print, shown = null, failOn = undefined) {
   const run = spawnSync(binary, ["--format", "json", output], { encoding: "utf8", maxBuffer: MAX_BUFFER });
   if (run.error) throw new CheckError(`${binary} could not be run: ${run.error.message}`);
   let parsed = null;
@@ -476,12 +494,19 @@ export function report(binary, result, output, print, shown = null) {
       "the capture: rerun with --output <file> to keep it.");
   }
   if (run.status === null || run.status > 1 || !parsed.complete || result.error || result.incomplete.length) return 2;
-  return run.status;
+  if (!failOn) return run.status;
+  const failing = parsed.findings.some((finding) => failOn.includes(finding.code)) ||
+    (failOn.includes("rows") && result.shrunk.length > 0);
+  if (!failing && (parsed.findings.length || result.shrunk.length)) {
+    print(`\n--fail-on ${failOn.join(",")} does not include these, so the check passes.`);
+  }
+  return failing ? 1 : 0;
 }
 
-// The whole check. Returns the exit status: 0 nothing found, 1 findings, 2 an
-// incomplete check or an error.
+// The whole check. Returns the exit status: 0 nothing fails the check, 1
+// something does, 2 an incomplete check or an error.
 export async function check(options, print = console.log) {
+  const failOn = parseFailOn(options.failOn);
   const root = path.resolve(options.root ?? process.cwd());
   const folder = path.resolve(root, options.migrations ?? "drizzle");
   const binary = findBinary(options.binary);
@@ -497,8 +522,11 @@ export async function check(options, print = console.log) {
       throw new CheckError(`${path.join(folder, "meta", "_journal.json")} does not exist`);
     }
     const migrations = snapshot(folder, path.join(dir, "migrations"));
+    let added = [];
     if (options.base) {
       const baseFolder = folderAt(options.base, folder, dir);
+      const atBase = new Set(baseFolder ? readMigrations(baseFolder).map((migration) => migration.tag) : []);
+      added = readMigrations(migrations, folder).filter((migration) => !atBase.has(migration.tag));
       const db = new runner.Database(database);
       try {
         if (options.foreignKeys !== undefined) db.pragma(`foreign_keys = ${options.foreignKeys ? "ON" : "OFF"}`);
@@ -509,7 +537,8 @@ export async function check(options, print = console.log) {
       } finally {
         db.close();
       }
-      print(`Checking against the migrations at ${options.base} (no rows). A migration whose SQL depends on rows is not covered.`);
+      print(`Checking against the migrations at ${options.base} (no rows but those they insert). A migration whose SQL ` +
+        "depends on rows is not covered.");
     } else {
       if (!options.database) throw new CheckError("pass --database <file>, or --base <git revision>");
       const source = path.resolve(root, options.database);
@@ -532,13 +561,23 @@ export async function check(options, print = console.log) {
       foreignKeys: options.foreignKeys,
       root,
     });
+    // The 0.45 migrator runs only entries newer than the newest one it
+    // recorded, so an entry added with an older `when` would never run.
+    for (const migration of added) {
+      if (result.cutoff !== null && !(result.cutoff < migration.when)) {
+        const file = path.relative(root, migration.file) || migration.file;
+        result.incomplete.push(`${file} (journal tag ${migration.tag}, when ${migration.when}) is new since ` +
+          `${options.base}, but the migrator skips it: its \`when\` is not later than ${result.cutoff}, that of the ` +
+          "newest migration it has run");
+      }
+    }
     // The binary scans this run's own file; --output gets a copy.
     const content = render(result);
     const scanned = path.join(dir, "capture.sql");
     fs.writeFileSync(scanned, content, { flag: "wx", mode: 0o600 });
     const output = options.output && path.resolve(root, options.output);
     if (output) writeCapture(output, content);
-    return report(binary, result, scanned, print, output && path.relative(root, output));
+    return report(binary, result, scanned, print, output && path.relative(root, output), failOn);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

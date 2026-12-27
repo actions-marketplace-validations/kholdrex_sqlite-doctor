@@ -39,6 +39,27 @@ The Rails gem `sqlite_doctor` and the npm package `sqlite-doctor-drizzle` live
 in `contrib/` and have their own version numbers. Both need the
 `sqlite-doctor` binary 0.3.0 or newer.
 
+### Unreleased in the adapters
+
+#### Added
+
+- `FAIL_ON` for `bin/rails sqlite_doctor:check` and `--fail-on` for
+  `sqlite-doctor-drizzle` choose what fails the check: finding codes, and
+  `rows` for a table that has fewer rows after migrating, as in
+  `SQLD001,SQLD003,rows`. That list lets a rebuild whose only finding is
+  `SQLD002`, which the rebuilds Rails and Drizzle generate inside a
+  transaction get, pass, and fails a migration that deleted rows even when
+  no finding explains why. Tables dropped or renamed, and rows replaced one
+  for one, do not count as lost rows. Without the list every finding fails
+  the check and lost rows do not, as before.
+
+#### Fixed
+
+- `sqlite-doctor-drizzle --base` makes the check incomplete (exit code `2`)
+  when a migration file added since the base revision is skipped by the
+  migrator because its journal `when` is not later than the newest one it
+  has run. Such a file used to pass the check without being run.
+
 ### `sqlite_doctor` gem 0.4.3 - 2026-12-27
 
 #### Fixed
